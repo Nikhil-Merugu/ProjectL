@@ -21,6 +21,65 @@ class GuardrailResult:
     bypassed_constraints_per_entity: tuple[tuple[str, ...], ...]
 
 
+_PRIMARY_LUT: tuple[str, ...] = ()
+_TRIGGERED_LUT: tuple[tuple[str, ...], ...] = ()
+
+
+def _init_reason_luts() -> tuple[tuple[str, ...], tuple[tuple[str, ...], ...]]:
+    primaries: list[str] = []
+    triggereds: list[tuple[str, ...]] = []
+    for code in range(128):
+        emergency = bool(code & 64)
+        soft_inv = bool(code & 32)
+        budget = bool(code & 16)
+        delta_up = bool(code & 8)
+        delta_down = bool(code & 4)
+        floor = bool(code & 2)
+        ceiling = bool(code & 1)
+
+        trig: list[str] = []
+        if emergency or soft_inv:
+            trig.append(ReasonCode.INVENTORY_THROTTLE.value)
+        if budget:
+            trig.append(ReasonCode.BUDGET_CIRCUIT_BREAKER.value)
+        if delta_up:
+            trig.append(ReasonCode.DELTA_CAP_UP.value)
+        elif delta_down:
+            trig.append(ReasonCode.DELTA_CAP_DOWN.value)
+        if floor:
+            trig.append(ReasonCode.FLOOR_CLAMP.value)
+        elif ceiling:
+            trig.append(ReasonCode.CEILING_CLAMP.value)
+        if not trig:
+            trig.append(ReasonCode.OPTIMAL_REPRICE.value)
+
+        if emergency:
+            primary = ReasonCode.INVENTORY_THROTTLE.value
+        elif budget:
+            primary = ReasonCode.BUDGET_CIRCUIT_BREAKER.value
+        elif floor:
+            primary = ReasonCode.FLOOR_CLAMP.value
+        elif ceiling:
+            primary = ReasonCode.CEILING_CLAMP.value
+        elif delta_up:
+            primary = ReasonCode.DELTA_CAP_UP.value
+        elif delta_down:
+            primary = ReasonCode.DELTA_CAP_DOWN.value
+        elif soft_inv:
+            primary = ReasonCode.INVENTORY_THROTTLE.value
+        else:
+            primary = ReasonCode.OPTIMAL_REPRICE.value
+
+        primaries.append(primary)
+        triggereds.append(tuple(trig))
+    return tuple(primaries), tuple(triggereds)
+
+
+_PRIMARY_LUT, _TRIGGERED_LUT = _init_reason_luts()
+_BYPASSED_EMPTY: tuple[str, ...] = ()
+_BYPASSED_LOWER_DELTA: tuple[str, ...] = ("LOWER_DELTA_LIMIT",)
+
+
 def round_half_up_cents(values: NDArray[np.float64]) -> NDArray[np.int64]:
     """Round nonnegative float64 cent bids to nearest integer cent (half-up)."""
     floored = np.floor(values)
@@ -159,53 +218,30 @@ def apply_guardrails(
 
     final_bid_cents = round_half_up_cents(bid)
 
-    primary_reasons: list[str] = []
-    triggered_per_entity: list[tuple[str, ...]] = []
-    bypassed_per_entity: list[tuple[str, ...]] = []
+    # Bit-packed vectorized LUT lookup preserving exact priority & execution order:
+    # Emergency inventory -> Budget breaker -> Absolute clamp -> Delta clamp
+    # -> Normal inventory throttle -> Optimal reprice
+    codes = (
+        (emergency_mask.astype(np.uint8) << 6)
+        | (soft_inv_mask.astype(np.uint8) << 5)
+        | (budget_mask.astype(np.uint8) << 4)
+        | (delta_up_mask.astype(np.uint8) << 3)
+        | (delta_down_mask.astype(np.uint8) << 2)
+        | (floor_mask.astype(np.uint8) << 1)
+        | ceiling_mask.astype(np.uint8)
+    ).tolist()
 
-    for idx in range(n):
-        triggered: list[str] = []
-        if inv_affected[idx]:
-            triggered.append(ReasonCode.INVENTORY_THROTTLE.value)
-        if budget_mask[idx]:
-            triggered.append(ReasonCode.BUDGET_CIRCUIT_BREAKER.value)
-        if delta_up_mask[idx]:
-            triggered.append(ReasonCode.DELTA_CAP_UP.value)
-        elif delta_down_mask[idx]:
-            triggered.append(ReasonCode.DELTA_CAP_DOWN.value)
-        if floor_mask[idx]:
-            triggered.append(ReasonCode.FLOOR_CLAMP.value)
-        elif ceiling_mask[idx]:
-            triggered.append(ReasonCode.CEILING_CLAMP.value)
-
-        if not triggered:
-            triggered.append(ReasonCode.OPTIMAL_REPRICE.value)
-
-        # Deterministic primary reason priority:
-        # Emergency inventory -> Budget breaker -> Absolute clamp -> Delta clamp
-        # -> Normal inventory throttle -> Optimal reprice
-        if emergency_mask[idx]:
-            primary = ReasonCode.INVENTORY_THROTTLE.value
-        elif budget_mask[idx]:
-            primary = ReasonCode.BUDGET_CIRCUIT_BREAKER.value
-        elif floor_mask[idx]:
-            primary = ReasonCode.FLOOR_CLAMP.value
-        elif ceiling_mask[idx]:
-            primary = ReasonCode.CEILING_CLAMP.value
-        elif delta_up_mask[idx]:
-            primary = ReasonCode.DELTA_CAP_UP.value
-        elif delta_down_mask[idx]:
-            primary = ReasonCode.DELTA_CAP_DOWN.value
-        elif soft_inv_mask[idx]:
-            primary = ReasonCode.INVENTORY_THROTTLE.value
-        else:
-            primary = ReasonCode.OPTIMAL_REPRICE.value
-
-        bypassed = ("LOWER_DELTA_LIMIT",) if delta_bypassed_mask[idx] else ()
-
-        primary_reasons.append(primary)
-        triggered_per_entity.append(tuple(triggered))
-        bypassed_per_entity.append(bypassed)
+    primary_lut = _PRIMARY_LUT
+    triggered_lut = _TRIGGERED_LUT
+    primary_reasons = tuple(primary_lut[c] for c in codes)
+    triggered_per_entity = tuple(triggered_lut[c] for c in codes)
+    if np.any(delta_bypassed_mask):
+        bypassed_per_entity = tuple(
+            _BYPASSED_LOWER_DELTA if b else _BYPASSED_EMPTY
+            for b in delta_bypassed_mask.tolist()
+        )
+    else:
+        bypassed_per_entity = (_BYPASSED_EMPTY,) * n
 
     return GuardrailResult(
         pre_round_bid_cents=bid,
@@ -213,7 +249,7 @@ def apply_guardrails(
         days_of_cover=days_of_cover,
         expected_pacing_fraction=expected_fraction,
         stage_traces=(inv_trace, budget_trace, delta_trace, bounds_trace),
-        primary_reasons=tuple(primary_reasons),
-        triggered_reasons_per_entity=tuple(triggered_per_entity),
-        bypassed_constraints_per_entity=tuple(bypassed_per_entity),
+        primary_reasons=primary_reasons,
+        triggered_reasons_per_entity=triggered_per_entity,
+        bypassed_constraints_per_entity=bypassed_per_entity,
     )

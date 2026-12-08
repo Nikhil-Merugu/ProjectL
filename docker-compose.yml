@@ -81,6 +81,7 @@ services:
       ADQUANT_CH_ANALYTICS_PASSWORD: adquant_ch_analytics_ro
       ADQUANT_API_HOST: "0.0.0.0"
       ADQUANT_API_PORT: "8000"
+      ADQUANT_REMOTE_AUTH_TOKEN: ${ADQUANT_REMOTE_AUTH_TOKEN:-}
     ports:
       - "127.0.0.1:${ADQUANT_API_PORT:-8000}:8000"
     depends_on:
@@ -111,6 +112,7 @@ services:
       ADQUANT_CH_ANALYTICS_PASSWORD: adquant_ch_analytics_ro
       ADQUANT_MCP_HOST: "0.0.0.0"
       ADQUANT_MCP_PORT: "8001"
+      ADQUANT_REMOTE_AUTH_TOKEN: ${ADQUANT_REMOTE_AUTH_TOKEN:-}
     ports:
       - "127.0.0.1:${ADQUANT_MCP_PORT:-8001}:8001"
     depends_on:

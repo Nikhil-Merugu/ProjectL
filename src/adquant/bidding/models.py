@@ -1,17 +1,18 @@
 from __future__ import annotations
 
+import hashlib
 import math
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import StrEnum
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 import numpy as np
 from numpy.typing import NDArray
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from adquant.db.models import BidDecisionRow, PolicyRecord
+from adquant.db.models import BidDecisionRow, PolicyRecord, canonical_json_digest, ensure_utc
 
 
 class ReasonCode(StrEnum):
@@ -195,3 +196,136 @@ class PolicyEvaluationResult:
     raw_bids_cents: NDArray[np.float64]
     is_actionable: NDArray[np.bool_]
     stage_traces: tuple[GuardrailStageTrace, ...]
+
+
+class DryRunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    baseline_policy_version: str = Field(default="v1", min_length=1)
+    candidate_policy_version: str = Field(default="v2", min_length=1)
+    start_ts: datetime | None = None
+    end_ts: datetime | None = None
+    snapshot_id: UUID | None = None
+    random_seed: int = Field(default=42, ge=0)
+    idempotency_key: str | None = Field(default=None, min_length=1)
+
+    @field_validator("start_ts", "end_ts")
+    @classmethod
+    def check_utc_hour_aligned(cls, value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
+        utc_dt = ensure_utc(value)
+        if utc_dt.minute != 0 or utc_dt.second != 0 or utc_dt.microsecond != 0:
+            raise ValueError("Replay timestamps must be aligned to an exact UTC hour")
+        return utc_dt
+
+    @model_validator(mode="after")
+    def validate_interval(self) -> DryRunRequest:
+        if (self.start_ts is None) != (self.end_ts is None):
+            raise ValueError("Both start_ts and end_ts must be provided together or both omitted")
+        if self.start_ts is not None and self.end_ts is not None:
+            if self.start_ts >= self.end_ts:
+                raise ValueError("start_ts must be strictly before end_ts")
+            if (self.end_ts - self.start_ts) > timedelta(days=90):
+                raise ValueError("Replay interval cannot exceed 90 days")
+        return self
+
+
+class BidDivergenceItem(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    decision_hour: datetime
+    campaign_id: UUID
+    sku_id: str
+    search_term: str
+    baseline_prev_bid_cents: float
+    candidate_prev_bid_cents: float
+    baseline_final_bid_cents: int
+    candidate_final_bid_cents: int
+    bid_delta_cents: int
+    abs_bid_delta_cents: int
+    cvr_posterior: float
+    baseline_reason_code: str
+    candidate_reason_code: str
+
+
+class BidDeltaSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    mean_delta_cents: float
+    median_delta_cents: float
+    p95_delta_cents: float
+    max_abs_delta_cents: float
+    mean_delta_fraction: float
+    median_delta_fraction: float
+    p95_delta_fraction: float
+    max_abs_delta_fraction: float
+
+
+class ReplayTimings(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    feature_load_ms: float
+    compute_ms: float
+    diff_ms: float
+    audit_write_ms: float
+    total_ms: float
+
+
+class DryRunDiffReport(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    comparison_run_id: UUID
+    baseline_run_id: UUID
+    candidate_run_id: UUID
+    status: Literal["completed"] = "completed"
+    replay_mode: Literal["observational_hourly"] = "observational_hourly"
+    snapshot_id: UUID
+    baseline_policy_version: str
+    candidate_policy_version: str
+    start_ts: datetime
+    end_ts: datetime
+    entity_count: int
+    decision_count: int
+    changed_decision_count: int
+    baseline_reason_histogram: dict[str, int]
+    candidate_reason_histogram: dict[str, int]
+    baseline_triggered_histogram: dict[str, int]
+    candidate_triggered_histogram: dict[str, int]
+    bid_delta_summary: BidDeltaSummary
+    top_divergences: list[BidDivergenceItem]
+    projected_spend_delta_cents: None = None
+    projected_profit_delta_cents: None = None
+    projection_status: Literal["unavailable"] = "unavailable"
+    projection_reason: str = "Observational replay has no counterfactual outcome model"
+    canonical_digest: str
+    timings: ReplayTimings
+
+    def canonical_payload(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "replay_mode": self.replay_mode,
+            "snapshot_id": str(self.snapshot_id),
+            "baseline_policy_version": self.baseline_policy_version,
+            "candidate_policy_version": self.candidate_policy_version,
+            "start_ts": ensure_utc(self.start_ts).isoformat(),
+            "end_ts": ensure_utc(self.end_ts).isoformat(),
+            "entity_count": self.entity_count,
+            "decision_count": self.decision_count,
+            "changed_decision_count": self.changed_decision_count,
+            "baseline_reason_histogram": self.baseline_reason_histogram,
+            "candidate_reason_histogram": self.candidate_reason_histogram,
+            "baseline_triggered_histogram": self.baseline_triggered_histogram,
+            "candidate_triggered_histogram": self.candidate_triggered_histogram,
+            "bid_delta_summary": self.bid_delta_summary.model_dump(mode="json"),
+            "top_divergences": [item.model_dump(mode="json") for item in self.top_divergences],
+            "projected_spend_delta_cents": None,
+            "projected_profit_delta_cents": None,
+            "projection_status": self.projection_status,
+            "projection_reason": self.projection_reason,
+        }
+
+    @classmethod
+    def compute_canonical_digest(cls, payload: dict[str, Any]) -> str:
+        raw = canonical_json_digest(payload)
+        return hashlib.sha256(raw.encode()).hexdigest()

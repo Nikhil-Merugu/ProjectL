@@ -43,6 +43,20 @@ def derive_hourly_rng(
     return np.random.Generator(np.random.PCG64(seed_int))
 
 
+def derive_policy_hourly_rng(
+    root_seed: int,
+    snapshot_id: UUID,
+    policy_version: str,
+    decision_hour: datetime,
+) -> np.random.Generator:
+    """Derive an isolated PCG64 generator per (root_seed, snapshot_id, policy_version, hour)."""
+    hour_utc = ensure_utc(decision_hour)
+    material = f"{root_seed}|{snapshot_id}|{policy_version}|{hour_utc.isoformat()}".encode()
+    digest = hashlib.sha256(material).digest()
+    seed_int = int.from_bytes(digest, byteorder="big", signed=False)
+    return np.random.Generator(np.random.PCG64(seed_int))
+
+
 def _to_validated_counts(
     clicks: ArrayLike,
     orders: ArrayLike,

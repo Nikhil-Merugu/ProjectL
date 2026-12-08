@@ -395,6 +395,25 @@ class OperationalSnapshotArrays:
     campaign_statuses: list[str]
 
 
+@dataclass(frozen=True, slots=True)
+class CampaignHourlyFinancialRow:
+    hour_ts: datetime
+    sku_id: str
+    impressions: int
+    clicks: int
+    orders: int
+    spend_cents: int
+    revenue_cents: int
+    historical_margin_fraction: float
+
+
+@dataclass(frozen=True, slots=True)
+class CampaignHourlySpendRow:
+    hour_ts: datetime
+    spend_cents: int
+    clicks: int
+
+
 def compute_decision_checksum(rows: list[BidDecisionRow]) -> str:
     sorted_rows = sorted(
         rows,

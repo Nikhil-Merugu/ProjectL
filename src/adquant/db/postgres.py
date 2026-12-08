@@ -376,6 +376,25 @@ class PostgresRepository:
             )
         return _row_to_snapshot(row)
 
+    async def get_latest_sealed_snapshot(self) -> SnapshotRecord:
+        pool = self._require_pool()
+        async with pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT * FROM snapshots
+                WHERE status = 'sealed'
+                ORDER BY sealed_at DESC NULLS LAST, created_at DESC
+                LIMIT 1
+                """
+            )
+            row = await cur.fetchone()
+        if row is None:
+            raise AdquantError(
+                ErrorCode.NOT_FOUND,
+                "No sealed snapshot exists; run 'adquant seed' first",
+            )
+        return _row_to_snapshot(row)
+
     async def verify_snapshot_sealed(self, snapshot_id: UUID) -> SnapshotRecord:
         snapshot = await self.get_snapshot(snapshot_id)
         if snapshot.status != "sealed":
