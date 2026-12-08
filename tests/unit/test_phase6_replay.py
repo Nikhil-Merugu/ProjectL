@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -442,10 +443,11 @@ async def test_canonical_repeatability_and_recursive_state_isolation() -> None:
 
 
 def test_cli_dry_run_help_shows_options() -> None:
-    res = runner.invoke(cli_app, ["dry-run", "--help"])
+    res = runner.invoke(cli_app, ["dry-run", "--help"], env={"NO_COLOR": "1", "TERM": "dumb"})
     assert res.exit_code == 0
-    assert "--baseline" in res.stdout
-    assert "--candidate" in res.stdout
-    assert "--start" in res.stdout
-    assert "--end" in res.stdout
-    assert "--idempotency-key" in res.stdout
+    plain = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", res.stdout)
+    assert "--baseline" in plain
+    assert "--candidate" in plain
+    assert "--start" in plain
+    assert "--end" in plain
+    assert "--idempotency-key" in plain

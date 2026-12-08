@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import re
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -440,9 +441,12 @@ def test_api_health_endpoints_and_cli_migrate_help(monkeypatch: pytest.MonkeyPat
         assert ready.json()["postgres"] == "unavailable"
         assert "postgresql://" not in ready.text
 
-    help_res = runner.invoke(cli_app, ["migrate", "--help"])
+    help_res = runner.invoke(
+        cli_app, ["migrate", "--help"], env={"NO_COLOR": "1", "TERM": "dumb"}
+    )
     assert help_res.exit_code == 0
-    assert "--target" in help_res.stdout
+    plain = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", help_res.stdout)
+    assert "--target" in plain
 
 
 @pytest.mark.asyncio

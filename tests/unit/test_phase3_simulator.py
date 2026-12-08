@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -238,8 +239,9 @@ async def test_sealer_refuses_duplicate_sealed_snapshot_and_verifies_policies() 
 
 
 def test_cli_seed_help_shows_replace_flag() -> None:
-    res = runner.invoke(cli_app, ["seed", "--help"])
+    res = runner.invoke(cli_app, ["seed", "--help"], env={"NO_COLOR": "1", "TERM": "dumb"})
     assert res.exit_code == 0
-    assert "--profile" in res.stdout
-    assert "--seed" in res.stdout
-    assert "--replace" in res.stdout
+    plain = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", res.stdout)
+    assert "--profile" in plain
+    assert "--seed" in plain
+    assert "--replace" in plain

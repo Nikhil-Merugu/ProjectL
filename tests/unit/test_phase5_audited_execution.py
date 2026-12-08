@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -561,7 +562,10 @@ def test_missing_coverage_fails_and_cli_run_help_works() -> None:
         )
     assert exc.value.code == ErrorCode.SNAPSHOT_INCOMPLETE
 
-    help_res = runner.invoke(cli_app, ["run", "--help"])
+    help_res = runner.invoke(
+        cli_app, ["run", "--help"], env={"NO_COLOR": "1", "TERM": "dumb"}
+    )
     assert help_res.exit_code == 0
-    assert "--snapshot" in help_res.stdout
-    assert "--idempotency-key" in help_res.stdout
+    plain = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", help_res.stdout)
+    assert "--snapshot" in plain
+    assert "--idempotency-key" in plain
