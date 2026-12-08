@@ -1,0 +1,122 @@
+services:
+  postgres:
+    image: postgres:16.6-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: adquant
+      POSTGRES_USER: adquant_migrate
+      POSTGRES_PASSWORD: adquant_migrate
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./docker/postgres:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U adquant_migrate -d adquant"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.11-alpine
+    restart: unless-stopped
+    environment:
+      CLICKHOUSE_DB: adquant
+      CLICKHOUSE_USER: adquant_ch_migrate
+      CLICKHOUSE_PASSWORD: adquant_ch_migrate
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ports:
+      - "127.0.0.1:8123:8123"
+      - "127.0.0.1:9000:9000"
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - ./docker/clickhouse:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:8123/ping || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["adquant", "migrate", "--target", "all"]
+    restart: "no"
+    environment:
+      ADQUANT_MODE: ${ADQUANT_MODE:-local}
+      ADQUANT_PG_DSN: postgresql://adquant_app:adquant_app@postgres:5432/adquant
+      ADQUANT_PG_MIGRATE_DSN: postgresql://adquant_migrate:adquant_migrate@postgres:5432/adquant
+      ADQUANT_CH_HOST: clickhouse
+      ADQUANT_CH_PORT: "8123"
+      ADQUANT_CH_DATABASE: adquant
+      ADQUANT_CH_MIGRATE_USER: adquant_ch_migrate
+      ADQUANT_CH_MIGRATE_PASSWORD: adquant_ch_migrate
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["uvicorn", "adquant.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    restart: unless-stopped
+    environment:
+      ADQUANT_MODE: ${ADQUANT_MODE:-local}
+      ADQUANT_PG_DSN: postgresql://adquant_app:adquant_app@postgres:5432/adquant
+      ADQUANT_PG_MIGRATE_DSN: postgresql://adquant_migrate:adquant_migrate@postgres:5432/adquant
+      ADQUANT_CH_HOST: clickhouse
+      ADQUANT_CH_PORT: "8123"
+      ADQUANT_CH_DATABASE: adquant
+      ADQUANT_CH_USER: adquant_ch_ingest
+      ADQUANT_CH_PASSWORD: adquant_ch_ingest
+      ADQUANT_CH_INGEST_USER: adquant_ch_ingest
+      ADQUANT_CH_INGEST_PASSWORD: adquant_ch_ingest
+      ADQUANT_CH_ANALYTICS_USER: adquant_ch_analytics_ro
+      ADQUANT_CH_ANALYTICS_PASSWORD: adquant_ch_analytics_ro
+      ADQUANT_API_HOST: "0.0.0.0"
+      ADQUANT_API_PORT: "8000"
+    ports:
+      - "127.0.0.1:${ADQUANT_API_PORT:-8000}:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready').read()\""]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["adquant", "mcp", "--transport", "http"]
+    restart: unless-stopped
+    environment:
+      ADQUANT_MODE: ${ADQUANT_MODE:-local}
+      ADQUANT_PG_DSN: postgresql://adquant_app:adquant_app@postgres:5432/adquant
+      ADQUANT_CH_HOST: clickhouse
+      ADQUANT_CH_PORT: "8123"
+      ADQUANT_CH_DATABASE: adquant
+      ADQUANT_CH_USER: adquant_ch_analytics_ro
+      ADQUANT_CH_PASSWORD: adquant_ch_analytics_ro
+      ADQUANT_CH_ANALYTICS_USER: adquant_ch_analytics_ro
+      ADQUANT_CH_ANALYTICS_PASSWORD: adquant_ch_analytics_ro
+      ADQUANT_MCP_HOST: "0.0.0.0"
+      ADQUANT_MCP_PORT: "8001"
+    ports:
+      - "127.0.0.1:${ADQUANT_MCP_PORT:-8001}:8001"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+volumes:
+  postgres_data:
+  clickhouse_data:

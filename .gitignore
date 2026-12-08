@@ -1,0 +1,26 @@
+# Environments & virtualenvs
+.venv/
+.env
+.env.*
+!.env.example
+
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# OS / Editor / Office lock files
+.DS_Store
+Thumbs.db
+~$*
