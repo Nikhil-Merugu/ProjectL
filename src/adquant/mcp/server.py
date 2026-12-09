@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hmac
 import json
 import logging
@@ -22,6 +23,7 @@ from adquant.config import Settings, get_settings
 from adquant.db.clickhouse import ClickHouseRepository
 from adquant.db.postgres import PostgresRepository
 from adquant.errors import AdquantError, ErrorCode
+from adquant.ingest.csv_importer import inspect_uploaded_report
 from adquant.metrics.anomalies import DEFAULT_ANOMALY_THRESHOLD_SIGMA, detect_spend_anomalies
 from adquant.metrics.attribution import explain_bid
 from adquant.metrics.semantic_layer import get_campaign_profitability
@@ -106,7 +108,7 @@ def create_mcp_server(
     ch_repo: ClickHouseRepository | None = None,
     access_context: AccessContext | None = None,
 ) -> FastMCP:
-    """Create the strict read-only FastMCP server exposing exactly 4 approved tools."""
+    """Create strict read-only FastMCP server exposing analytics and inspection tools."""
     cfg = settings or get_settings()
     ctx = access_context or AccessContext.local_unrestricted()
 
@@ -114,7 +116,8 @@ def create_mcp_server(
         name="adquant",
         instructions=(
             "Read-only advertising analytics, bid attribution, anomaly detection, "
-            "and policy replay comparison server. No mutation or raw-SQL tools exist."
+            "policy replay comparison, and non-mutating report inspection server. "
+            "No mutation or raw-SQL tools exist."
         ),
     )
 
@@ -218,6 +221,89 @@ def create_mcp_server(
                 settings=cfg,
                 pg_repo=pg_repo,
                 ch_repo=ch_repo,
+            )
+            return res.model_dump(mode="json")
+        except Exception as exc:
+            _raise_structured_tool_error(exc)
+            raise AssertionError("unreachable") from exc
+
+    @mcp.tool(name="inspect_uploaded_report")
+    async def tool_inspect_uploaded_report(
+        report_csv: str | None = None,
+        report_b64: str | None = None,
+        report_filename: str = "amazon_search_term_report.csv",
+        economics_csv: str | None = None,
+        economics_b64: str | None = None,
+        economics_filename: str = "sku_unit_economics.csv",
+    ) -> dict[str, Any]:
+        """Inspect an uploaded .csv/.xlsx Search Term Report without writing to databases."""
+        try:
+            if report_b64 is not None:
+                try:
+                    rep_bytes = base64.b64decode(report_b64, validate=True)
+                except Exception as exc:
+                    raise AdquantError(
+                        ErrorCode.INVALID_INPUT, f"Invalid base64 report payload: {exc}"
+                    ) from exc
+            elif report_csv is not None:
+                rep_bytes = report_csv.encode("utf-8")
+            else:
+                raise AdquantError(
+                    ErrorCode.INVALID_INPUT,
+                    "Supply either report_csv or report_b64 for inspection.",
+                )
+
+            econ_bytes: bytes | None = None
+            if economics_b64 is not None:
+                try:
+                    econ_bytes = base64.b64decode(economics_b64, validate=True)
+                except Exception as exc:
+                    raise AdquantError(
+                        ErrorCode.INVALID_INPUT, f"Invalid base64 economics payload: {exc}"
+                    ) from exc
+            elif economics_csv is not None:
+                econ_bytes = economics_csv.encode("utf-8")
+
+            res = inspect_uploaded_report(
+                report_bytes=rep_bytes,
+                report_filename=report_filename,
+                economics_bytes=econ_bytes,
+                economics_filename=economics_filename,
+            )
+            return res.model_dump(mode="json")
+        except Exception as exc:
+            _raise_structured_tool_error(exc)
+            raise AssertionError("unreachable") from exc
+
+    @mcp.tool(name="propose_spreadsheet_schema")
+    async def tool_propose_spreadsheet_schema(
+        report_csv: str | None = None,
+        report_b64: str | None = None,
+        report_filename: str = "amazon_search_term_report.csv",
+    ) -> dict[str, Any]:
+        """Inspect non-standard headers + 3 sample rows and propose a canonical column mapping."""
+        try:
+            if report_b64 is not None:
+                try:
+                    rep_bytes = base64.b64decode(report_b64, validate=True)
+                except Exception as exc:
+                    raise AdquantError(
+                        ErrorCode.INVALID_INPUT, f"Invalid base64 report payload: {exc}"
+                    ) from exc
+            elif report_csv is not None:
+                rep_bytes = report_csv.encode("utf-8")
+            else:
+                raise AdquantError(
+                    ErrorCode.INVALID_INPUT,
+                    "Supply either report_csv or report_b64 for schema proposal.",
+                )
+
+            from adquant.agent.schema_mapper import propose_column_mapping
+
+            res = await propose_column_mapping(
+                report_bytes=rep_bytes,
+                report_filename=report_filename,
+                settings=cfg,
             )
             return res.model_dump(mode="json")
         except Exception as exc:

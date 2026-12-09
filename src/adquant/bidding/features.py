@@ -817,6 +817,15 @@ class ReplayFeatureStepper:
             campaign_statuses=tuple(statuses),
         )
 
+    def step_spend_cents(self, step_idx: int) -> NDArray[np.int64]:
+        """Return observed spend in cents per entity during the given evaluation hour index."""
+        out = np.zeros(self.entity_count, dtype=np.int64)
+        h_rel = self.warmup_hours + step_idx
+        bucket = self._buckets.get(h_rel)
+        if bucket is not None and bucket.ent_indices.size > 0:
+            np.add.at(out, bucket.ent_indices, bucket.spend_cents.astype(np.int64))
+        return out
+
     def make_batch(
         self, state: ReplayHourState, previous_bid_cents: NDArray[np.float64]
     ) -> FrozenFeatureBatch:

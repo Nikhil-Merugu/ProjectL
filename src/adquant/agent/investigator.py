@@ -1,0 +1,1021 @@
+from __future__ import annotations
+
+import json
+import re
+import time
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from typing import Any, Literal
+from uuid import uuid4
+
+import httpx
+from fastmcp import Client
+from fastmcp.exceptions import ToolError
+
+from adquant.agent.models import AgentAskRequest, AgentAskResponse, ToolInvocationTrace
+from adquant.agent.providers import (
+    LlmProviderName,
+    ToolResultMessage,
+    append_tool_results,
+    init_conversation,
+    invoke_provider_turn,
+    resolve_provider_from_hint,
+    sanitize_secret_text,
+    validate_provider_model,
+)
+from adquant.bidding.models import ReasonCode
+from adquant.config import Settings, get_settings
+from adquant.db.clickhouse import ClickHouseRepository
+from adquant.db.postgres import PostgresRepository
+from adquant.errors import ErrorCode
+from adquant.mcp.server import create_mcp_server
+from adquant.metrics.validators import AccessContext
+
+MAX_AGENT_STEPS = 5
+
+_UUID_RE = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
+_ISO_HOUR_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})\b")
+_QUOTED_RE = re.compile(r'["\']([^"\']{2,120})["\']')
+_SKU_RE = re.compile(r"\bSKU[-_A-Z0-9]+\b", re.IGNORECASE)
+_DOLLAR_RE = re.compile(r"(-?)\$(\d[\d,]*(?:\.\d+)?)")
+_PCT_RE = re.compile(r"(-?\d+(?:\.\d+)?)%")
+_KNOWN_REASON_CODES = {rc.value for rc in ReasonCode}
+_REASON_TOKEN_RE = re.compile(r"\b(" + "|".join(sorted(_KNOWN_REASON_CODES)) + r")\b")
+
+
+def _fmt_usd(cents: Any) -> str | None:
+    if cents is None:
+        return None
+    try:
+        dec = Decimal(str(cents))
+    except InvalidOperation:
+        return None
+    if not dec.is_finite():
+        return None
+    dollars = (dec / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if dollars < 0:
+        return f"-${abs(dollars):.2f}"
+    return f"${dollars:.2f}"
+
+
+def _extract_tool_json(result: Any) -> dict[str, Any]:
+    structured = getattr(result, "structured_content", None)
+    if isinstance(structured, dict):
+        return structured
+    data = getattr(result, "data", None)
+    if isinstance(data, dict):
+        return data
+    content = getattr(result, "content", None) or []
+    for item in content:
+        text = getattr(item, "text", None)
+        if isinstance(text, str) and text.strip():
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return parsed
+    return {}
+
+
+async def _call_mcp_tool(
+    client: Client[Any],
+    step_index: int,
+    tool_name: str,
+    arguments: dict[str, Any],
+) -> ToolInvocationTrace:
+    clean_args = {k: v for k, v in arguments.items() if v is not None}
+    t0 = time.perf_counter()
+    try:
+        res = await client.call_tool(tool_name, clean_args)
+        dur = round((time.perf_counter() - t0) * 1000.0, 3)
+        payload = _extract_tool_json(res)
+        return ToolInvocationTrace(
+            step_index=step_index,
+            tool_name=tool_name,
+            arguments=clean_args,
+            status="ok",
+            raw_payload=payload,
+            duration_ms=dur,
+        )
+    except ToolError as exc:
+        dur = round((time.perf_counter() - t0) * 1000.0, 3)
+        raw_text = str(exc)
+        err_payload: dict[str, Any] = {}
+        err_code: str | None = None
+        try:
+            parsed = json.loads(raw_text)
+            if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict):
+                err_payload = parsed
+                err_code = str(parsed["error"].get("code") or "") or None
+        except json.JSONDecodeError:
+            err_payload = {"error": {"code": "TOOL_ERROR", "message": raw_text}}
+            err_code = "TOOL_ERROR"
+        return ToolInvocationTrace(
+            step_index=step_index,
+            tool_name=tool_name,
+            arguments=clean_args,
+            status="error",
+            error_code=err_code,
+            raw_payload=err_payload,
+            duration_ms=dur,
+        )
+
+
+def _extract_entities_from_question(req: AgentAskRequest) -> dict[str, Any]:
+    uuids = _UUID_RE.findall(req.question)
+    hours = _ISO_HOUR_RE.findall(req.question)
+    quoted = _QUOTED_RE.findall(req.question)
+    skus = _SKU_RE.findall(req.question)
+
+    campaign_id = req.campaign_id
+    baseline_run_id = req.baseline_run_id
+    candidate_run_id = req.candidate_run_id
+    run_id = req.run_id
+
+    q_low = req.question.lower()
+    if campaign_id is None and uuids and ("compare" not in q_low):
+        campaign_id = uuids[0]
+    if (
+        baseline_run_id is None
+        and candidate_run_id is None
+        and len(uuids) >= 2
+        and any(w in q_low for w in ("compare", "dry", "policy", "v1", "v2"))
+    ):
+        baseline_run_id = uuids[0]
+        candidate_run_id = uuids[1]
+
+    return {
+        "campaign_id": campaign_id,
+        "sku_id": req.sku_id or (skus[0] if skus else None),
+        "search_term": req.search_term or (quoted[0] if quoted else None),
+        "decision_hour": req.decision_hour or (hours[0] if hours else None),
+        "run_id": run_id,
+        "baseline_run_id": baseline_run_id,
+        "candidate_run_id": candidate_run_id,
+        "snapshot_id": req.snapshot_id,
+        "start_date": req.start_date,
+        "end_date": req.end_date,
+        "start_ts": req.start_ts,
+        "end_ts": req.end_ts,
+        "threshold_sigma": req.threshold_sigma,
+    }
+
+
+def _format_profitability_summary(data: dict[str, Any]) -> str:
+    spend_usd = _fmt_usd(data.get("spend_cents"))
+    rev_usd = _fmt_usd(data.get("revenue_cents"))
+    prof_usd = _fmt_usd(data.get("contribution_profit_cents"))
+    eff_cpc = data.get("effective_cpc_cents")
+    eff_cpc_fmt = f"{eff_cpc} cents" if eff_cpc is not None else "None (undefined)"
+    acos_fmt = str(data.get("acos")) if data.get("acos") is not None else "None (undefined)"
+    roas_fmt = str(data.get("roas")) if data.get("roas") is not None else "None (undefined)"
+
+    parts = [
+        f"Campaign profitability (campaign_id={data.get('campaign_id')}, "
+        f"snapshot_id={data.get('snapshot_id')}, "
+        f"interval={data.get('start_ts')}..{data.get('end_ts')}):",
+        f"- spend_cents={data.get('spend_cents')} ({spend_usd}), "
+        f"revenue_cents={data.get('revenue_cents')} ({rev_usd}), "
+        f"contribution_profit_cents={data.get('contribution_profit_cents')} ({prof_usd})",
+        f"- clicks={data.get('clicks')}, orders={data.get('orders')}, "
+        f"impressions={data.get('impressions')}",
+        f"- acos={acos_fmt}, roas={roas_fmt}, effective_cpc_cents={eff_cpc_fmt}",
+        f"- undefined_metrics={data.get('undefined_metrics', [])}",
+        f"- tacos_status={data.get('tacos_status')} ({data.get('tacos_reason')})",
+    ]
+    return "\n".join(parts)
+
+
+def _format_anomaly_summary(data: dict[str, Any]) -> str:
+    anomalies = data.get("anomalies") or []
+    lines = [
+        f"Spend anomaly scan (campaign_id={data.get('campaign_id')}, "
+        f"evaluated_hours={data.get('evaluated_hours')}, "
+        f"threshold_sigma={data.get('threshold_sigma')}):"
+    ]
+    if not anomalies:
+        lines.append("- No positive anomalies exceeded threshold_sigma.")
+    else:
+        for item in anomalies[:5]:
+            reasons = ",".join(item.get("audit_context_reasons") or []) or "NONE"
+            obs = item.get("observed_value")
+            obs_extra = (
+                f" ({_fmt_usd(obs)})"
+                if item.get("metric") == "spend_cents" and _fmt_usd(obs)
+                else ""
+            )
+            lines.append(
+                f"- hour_ts={item.get('hour_ts')} metric={item.get('metric')} "
+                f"observed_value={obs}{obs_extra} "
+                f"reference_mean={item.get('reference_mean')} "
+                f"z_score={item.get('z_score')} "
+                f"audit_context_reasons={reasons}"
+            )
+    lines.append(f"- note={data.get('context_disclaimer')}")
+    return "\n".join(lines)
+
+
+def _format_bid_explanation_summary(data: dict[str, Any]) -> str:
+    reasons = ",".join(data.get("triggered_reasons") or [])
+    bypassed = ",".join(data.get("bypassed_constraints") or []) or "NONE"
+    prev_usd = _fmt_usd(data.get("previous_bid_cents"))
+    raw_usd = _fmt_usd(data.get("raw_bid_cents"))
+    fin_usd = _fmt_usd(data.get("final_bid_cents"))
+    return "\n".join(
+        [
+            f"Bid decision trace (run_id={data.get('run_id')}, "
+            f"decision_hour={data.get('decision_hour')}, "
+            f"policy_version={data.get('policy_version')}):",
+            f"- entity: campaign_id={data.get('campaign_id')}, sku_id={data.get('sku_id')}, "
+            f"search_term={data.get('search_term')}",
+            f"- posterior: trailing_clicks={data.get('trailing_clicks')}, "
+            f"trailing_orders={data.get('trailing_orders')}, "
+            f"selected_cvr={data.get('selected_cvr')}, "
+            f"prior_fallback_source={data.get('prior_fallback_source')}",
+            f"- bids: previous_bid_cents={data.get('previous_bid_cents')} ({prev_usd}), "
+            f"raw_bid_cents={data.get('raw_bid_cents')} ({raw_usd}), "
+            f"pre_round_bid_cents={data.get('pre_round_bid_cents')}, "
+            f"final_bid_cents={data.get('final_bid_cents')} ({fin_usd}), "
+            f"bid_delta_cents={data.get('bid_delta_cents')}",
+            f"- guardrails: primary_reason={data.get('primary_reason')}, "
+            f"triggered_reasons={reasons}, bypassed_constraints={bypassed}",
+        ]
+    )
+
+
+def _format_comparison_summary(data: dict[str, Any]) -> str:
+    summary = data.get("bid_delta_summary") or {}
+    lines = [
+        f"Policy dry-run comparison ({data.get('baseline_policy_version')} vs "
+        f"{data.get('candidate_policy_version')}, snapshot_id={data.get('snapshot_id')}):",
+        f"- baseline_run_id={data.get('baseline_run_id')}, "
+        f"candidate_run_id={data.get('candidate_run_id')}",
+        f"- decision_count={data.get('decision_count')}, "
+        f"changed_decision_count={data.get('changed_decision_count')}",
+        f"- mean_delta_cents={summary.get('mean_delta_cents')}, "
+        f"median_delta_cents={summary.get('median_delta_cents')}, "
+        f"p95_delta_cents={summary.get('p95_delta_cents')}, "
+        f"max_abs_delta_cents={summary.get('max_abs_delta_cents')}",
+        f"- baseline_reason_histogram="
+        f"{json.dumps(data.get('baseline_reason_histogram', {}), sort_keys=True)}",
+        f"- candidate_reason_histogram="
+        f"{json.dumps(data.get('candidate_reason_histogram', {}), sort_keys=True)}",
+    ]
+    impact = data.get("observational_guardrail_impact")
+    if isinstance(impact, dict):
+        emerg_hrs = impact.get("emergency_inventory_entity_hours")
+        emerg_spend = impact.get("emergency_inventory_observed_spend_cents")
+        zc_hrs = impact.get("zero_conv_high_click_lowered_entity_hours")
+        zc_spend = impact.get("zero_conv_high_click_observed_spend_cents")
+        lines.append(
+            f"- observational_guardrail_impact: "
+            f"emergency_inventory_entity_hours={emerg_hrs}, "
+            f"emergency_inventory_observed_spend_cents={emerg_spend} ({_fmt_usd(emerg_spend)}), "
+            f"zero_conv_high_click_lowered_entity_hours={zc_hrs}, "
+            f"zero_conv_high_click_observed_spend_cents={zc_spend} ({_fmt_usd(zc_spend)})"
+        )
+    top_divs = data.get("top_divergences") or []
+    for div in top_divs[:3]:
+        lines.append(
+            f"- divergence: search_term={div.get('search_term')} "
+            f"decision_hour={div.get('decision_hour')} "
+            f"baseline_final_bid_cents={div.get('baseline_final_bid_cents')} "
+            f"candidate_final_bid_cents={div.get('candidate_final_bid_cents')} "
+            f"bid_delta_cents={div.get('bid_delta_cents')} "
+            f"candidate_reason_code={div.get('candidate_reason_code')}"
+        )
+    lines.append(
+        f"- projection_status={data.get('projection_status')} ({data.get('projection_reason')})"
+    )
+    return "\n".join(lines)
+
+
+def _format_tool_error(trace: ToolInvocationTrace) -> tuple[str, str | None, str]:
+    err = trace.raw_payload.get("error") or {}
+    code = str(err.get("code") or trace.error_code or "TOOL_ERROR")
+    msg = str(err.get("message") or "Tool execution failed")
+    details = err.get("details") or {}
+    if code == ErrorCode.AMBIGUOUS_ATTRIBUTION.value:
+        candidates = details.get("candidate_campaign_ids")
+        extra = f" Candidate campaign_id values: {candidates}." if candidates else ""
+        text = (
+            f"Refused with {code}: {msg}.{extra} "
+            "Please provide an explicit campaign_id or run_id to disambiguate."
+        )
+        return text, code, text
+    if code == ErrorCode.UNAUTHORIZED.value:
+        text = f"Refused with {code}: {msg}."
+        return text, code, text
+    text = f"Tool {trace.tool_name} returned {code}: {msg}"
+    return text, code, text
+
+
+def _format_traces_section_list(traces: list[ToolInvocationTrace]) -> str:
+    sections: list[str] = []
+    for tr in traces:
+        if tr.status == "error":
+            err_txt, _c, _l = _format_tool_error(tr)
+            sections.append(err_txt)
+        elif tr.tool_name == "get_campaign_profitability":
+            sections.append(_format_profitability_summary(tr.raw_payload))
+        elif tr.tool_name == "explain_bid_change":
+            sections.append(_format_bid_explanation_summary(tr.raw_payload))
+        elif tr.tool_name == "detect_spend_anomalies":
+            sections.append(_format_anomaly_summary(tr.raw_payload))
+        elif tr.tool_name == "compare_policy_dry_run":
+            sections.append(_format_comparison_summary(tr.raw_payload))
+    return "\n\n".join(sections)
+
+
+def _collect_citations_and_allowed_sets(
+    traces: list[ToolInvocationTrace],
+) -> tuple[list[str], list[str], list[str], list[str], set[Decimal], set[str]]:
+    entities: list[str] = []
+    reason_codes: list[str] = []
+    decision_ids: list[str] = []
+    allowed_dollars: set[Decimal] = set()
+    allowed_pcts: set[str] = set()
+    cited_currency: list[str] = []
+
+    def _add_unique(target: list[str], val: object) -> None:
+        if val is None:
+            return
+        s = str(val).strip()
+        if s and s not in target:
+            target.append(s)
+
+    def _walk(obj: Any, parent_key: str = "") -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                k_str = str(k)
+                if k_str in {
+                    "primary_reason",
+                    "baseline_reason_code",
+                    "candidate_reason_code",
+                }:
+                    _add_unique(reason_codes, v)
+                elif k_str in {
+                    "triggered_reasons",
+                    "audit_context_reasons",
+                } and isinstance(v, list):
+                    for item in v:
+                        _add_unique(reason_codes, item)
+                elif k_str in {
+                    "baseline_reason_histogram",
+                    "candidate_reason_histogram",
+                    "baseline_triggered_histogram",
+                    "candidate_triggered_histogram",
+                } and isinstance(v, dict):
+                    for r_key in v:
+                        _add_unique(reason_codes, r_key)
+                elif k_str in {"campaign_id", "sku_id", "search_term"}:
+                    _add_unique(entities, v)
+                elif k_str in {
+                    "run_id",
+                    "baseline_run_id",
+                    "candidate_run_id",
+                    "comparison_run_id",
+                }:
+                    _add_unique(decision_ids, v)
+                elif k_str.endswith("_cents") or k_str in {
+                    "inventory_before_cents",
+                    "inventory_after_cents",
+                    "budget_before_cents",
+                    "budget_after_cents",
+                    "delta_before_cents",
+                    "delta_after_cents",
+                    "bounds_before_cents",
+                    "bounds_after_cents",
+                }:
+                    if v is not None and isinstance(v, (int, float, str)):
+                        try:
+                            dec = Decimal(str(v))
+                            if dec.is_finite():
+                                d2 = (dec / Decimal("100")).quantize(
+                                    Decimal("0.01"), rounding=ROUND_HALF_UP
+                                )
+                                allowed_dollars.add(d2)
+                                allowed_dollars.add(dec)
+                        except InvalidOperation:
+                            pass
+                elif k_str == "observed_value" and obj.get("metric") == "spend_cents":
+                    try:
+                        dec = Decimal(str(v))
+                        allowed_dollars.add(
+                            (dec / Decimal("100")).quantize(
+                                Decimal("0.01"), rounding=ROUND_HALF_UP
+                            )
+                        )
+                    except InvalidOperation:
+                        pass
+                elif k_str in {"acos", "margin_fraction", "selected_cvr"} and v is not None:
+                    try:
+                        dec = Decimal(str(v))
+                        allowed_pcts.add(f"{(dec * Decimal('100')).quantize(Decimal('0.01'))}")
+                    except InvalidOperation:
+                        pass
+                elif k_str.endswith("_pct") and v is not None:
+                    allowed_pcts.add(str(v))
+                _walk(v, k_str)
+        elif isinstance(obj, list):
+            for item in obj:
+                _walk(item, parent_key)
+
+    for tr in traces:
+        _walk(tr.raw_payload)
+
+    return entities, reason_codes, decision_ids, cited_currency, allowed_dollars, allowed_pcts
+
+
+def _verify_and_extract_answer_citations(
+    answer: str,
+    traces: list[ToolInvocationTrace],
+) -> tuple[bool, list[str], list[str]]:
+    """Verify every dollar amount, percentage, and reason code in answer exists in tool_traces."""
+    _, trace_reasons, _, _, allowed_dollars, allowed_pcts = _collect_citations_and_allowed_sets(
+        traces
+    )
+    allowed_reason_set = set(trace_reasons)
+
+    found_dollars: list[str] = []
+    for sign, digits in _DOLLAR_RE.findall(answer):
+        cleaned = f"{sign}{digits.replace(',', '')}"
+        try:
+            dec = Decimal(cleaned).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        except InvalidOperation:
+            return False, [], []
+        if dec not in allowed_dollars:
+            return False, [], []
+        formatted = f"-${abs(dec):.2f}" if dec < 0 else f"${dec:.2f}"
+        if formatted not in found_dollars:
+            found_dollars.append(formatted)
+
+    for pct_raw in _PCT_RE.findall(answer):
+        try:
+            p_norm = str(Decimal(pct_raw).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+        except InvalidOperation:
+            return False, [], []
+        if pct_raw not in allowed_pcts and p_norm not in allowed_pcts:
+            return False, [], []
+
+    found_reasons: list[str] = []
+    for r_code in _REASON_TOKEN_RE.findall(answer):
+        if r_code not in allowed_reason_set:
+            return False, [], []
+        if r_code not in found_reasons:
+            found_reasons.append(r_code)
+
+    # Reject hallucinated numeric TACOS claims unless the sentence clearly states unavailability.
+    for sentence in re.split(r"(?<=[.!?])\s+|\n+", answer):
+        s_low = sentence.lower()
+        if (
+            re.search(r"\btacos\b", s_low)
+            and re.search(r"\d", s_low)
+            and not any(
+                marker in s_low
+                for marker in ("unavailable", "not available", "cannot", "no total store")
+            )
+        ):
+            return False, [], []
+
+    return True, found_dollars, found_reasons
+
+
+def _build_response(
+    *,
+    request: AgentAskRequest,
+    answer: str,
+    execution_mode: Literal["llm", "deterministic_planner"],
+    provider: str,
+    tool_traces: list[ToolInvocationTrace],
+    limitations: list[str],
+    error_code: str | None,
+    model: str | None = None,
+    grounding_gate_triggered: bool = False,
+) -> AgentAskResponse:
+    entities, trace_reasons, decision_ids, _, _, _ = _collect_citations_and_allowed_sets(
+        tool_traces
+    )
+    ok, cited_dollars, answer_reasons = _verify_and_extract_answer_citations(answer, tool_traces)
+    final_answer = answer
+    gate_fired = grounding_gate_triggered
+    final_flags = list(dict.fromkeys(limitations))
+
+    if not ok:
+        gate_fired = True
+        final_flags.append("grounding_gate_replaced_ungrounded_llm_output")
+        final_answer = _format_traces_section_list(tool_traces) or (
+            "No grounded MCP tool output available to answer safely."
+        )
+        _, cited_dollars, answer_reasons = _verify_and_extract_answer_citations(
+            final_answer, tool_traces
+        )
+
+    all_reasons = list(dict.fromkeys([*answer_reasons, *trace_reasons]))
+    return AgentAskResponse(
+        question=request.question,
+        answer=final_answer,
+        execution_mode=execution_mode,
+        provider=provider,
+        model=model,
+        tool_traces=tool_traces,
+        cited_entities=entities,
+        cited_reason_codes=all_reasons,
+        cited_currency_amounts=cited_dollars,
+        cited_decision_ids=decision_ids,
+        refusal_or_limitation_flags=final_flags,
+        grounding_gate_triggered=gate_fired,
+        error_code=error_code,
+        request_id=str(uuid4()),
+    )
+
+
+async def _run_deterministic_planner(
+    client: Client[Any],
+    request: AgentAskRequest,
+) -> AgentAskResponse:
+    ctx = _extract_entities_from_question(request)
+    q_low = request.question.lower()
+
+    asks_tacos = "tacos" in q_low or "total store" in q_low
+    asks_projection = any(
+        kw in q_low
+        for kw in (
+            "projected profit",
+            "projected spend",
+            "forecast profit",
+            "counterfactual",
+            "predict revenue",
+            "predicted profit",
+        )
+    )
+    asks_anomaly = any(
+        kw in q_low for kw in ("anomaly", "anomalies", "spike", "z-score", "z score")
+    )
+    asks_explain = any(
+        kw in q_low
+        for kw in ("explain", "why did bid", "bid change", "why was the bid", "guardrail trace")
+    ) or (ctx["sku_id"] is not None and ctx["search_term"] is not None and not asks_anomaly)
+    asks_compare = any(
+        kw in q_low for kw in ("compare", "dry-run", "dry run", "v1", "v2", "policy")
+    ) or (ctx["baseline_run_id"] is not None and ctx["candidate_run_id"] is not None)
+    asks_profit = any(
+        kw in q_low
+        for kw in ("profit", "acos", "roas", "cpc", "spend", "revenue", "margin", "tacos")
+    )
+
+    traces: list[ToolInvocationTrace] = []
+    sections: list[str] = []
+    limitations: list[str] = []
+    error_code: str | None = None
+
+    def _next_step() -> int:
+        return len(traces)
+
+    # 1. Anomaly + multi-step root-cause chain (detect -> explain / compare)
+    if asks_anomaly:
+        if ctx["campaign_id"] is None:
+            msg = (
+                "Cannot investigate spend anomalies without an explicit campaign_id. "
+                "Please specify campaign_id so detect_spend_anomalies can inspect that campaign."
+            )
+            return _build_response(
+                request=request,
+                answer=msg,
+                execution_mode="deterministic_planner",
+                provider="deterministic_planner",
+                tool_traces=[],
+                limitations=["missing_campaign_id"],
+                error_code=None,
+            )
+        anom_tr = await _call_mcp_tool(
+            client,
+            _next_step(),
+            "detect_spend_anomalies",
+            {
+                "campaign_id": ctx["campaign_id"],
+                "start_date": ctx["start_date"],
+                "end_date": ctx["end_date"],
+                "start_ts": ctx["start_ts"],
+                "end_ts": ctx["end_ts"],
+                "threshold_sigma": ctx["threshold_sigma"],
+                "snapshot_id": ctx["snapshot_id"],
+            },
+        )
+        traces.append(anom_tr)
+        if anom_tr.status == "error":
+            err_txt, error_code, lim = _format_tool_error(anom_tr)
+            sections.append(err_txt)
+            limitations.append(lim)
+        else:
+            sections.append(_format_anomaly_summary(anom_tr.raw_payload))
+            anomalies = anom_tr.raw_payload.get("anomalies") or []
+            if (
+                len(traces) < MAX_AGENT_STEPS
+                and anomalies
+                and ctx["sku_id"] is not None
+                and ctx["search_term"] is not None
+            ):
+                target_hour = ctx["decision_hour"] or anomalies[0].get("hour_ts")
+                exp_tr = await _call_mcp_tool(
+                    client,
+                    _next_step(),
+                    "explain_bid_change",
+                    {
+                        "sku_id": ctx["sku_id"],
+                        "search_term": ctx["search_term"],
+                        "decision_hour": target_hour,
+                        "campaign_id": ctx["campaign_id"],
+                        "run_id": ctx["run_id"] or ctx["candidate_run_id"],
+                    },
+                )
+                traces.append(exp_tr)
+                if exp_tr.status == "error":
+                    err_txt, error_code, lim = _format_tool_error(exp_tr)
+                    sections.append(err_txt)
+                    limitations.append(lim)
+                else:
+                    sections.append(_format_bid_explanation_summary(exp_tr.raw_payload))
+
+        if (
+            len(traces) < MAX_AGENT_STEPS
+            and ctx["baseline_run_id"] is not None
+            and ctx["candidate_run_id"] is not None
+        ):
+            cmp_tr = await _call_mcp_tool(
+                client,
+                _next_step(),
+                "compare_policy_dry_run",
+                {
+                    "baseline_run_id": ctx["baseline_run_id"],
+                    "candidate_run_id": ctx["candidate_run_id"],
+                },
+            )
+            traces.append(cmp_tr)
+            if cmp_tr.status == "error":
+                err_txt, error_code, lim = _format_tool_error(cmp_tr)
+                sections.append(err_txt)
+                limitations.append(lim)
+            else:
+                sections.append(_format_comparison_summary(cmp_tr.raw_payload))
+                limitations.append(
+                    f"projection_status={cmp_tr.raw_payload.get('projection_status')}"
+                )
+
+    # 2. Multi-step profitability + policy dry-run comparison workflow
+    elif asks_profit and asks_compare and (
+        ctx["campaign_id"] is not None
+        and ctx["baseline_run_id"] is not None
+        and ctx["candidate_run_id"] is not None
+    ):
+        prof_tr = await _call_mcp_tool(
+            client,
+            _next_step(),
+            "get_campaign_profitability",
+            {
+                "campaign_id": ctx["campaign_id"],
+                "start_date": ctx["start_date"],
+                "end_date": ctx["end_date"],
+                "start_ts": ctx["start_ts"],
+                "end_ts": ctx["end_ts"],
+                "snapshot_id": ctx["snapshot_id"],
+            },
+        )
+        traces.append(prof_tr)
+        if prof_tr.status == "error":
+            err_txt, error_code, lim = _format_tool_error(prof_tr)
+            sections.append(err_txt)
+            limitations.append(lim)
+        else:
+            sections.append(_format_profitability_summary(prof_tr.raw_payload))
+
+        cmp_tr = await _call_mcp_tool(
+            client,
+            _next_step(),
+            "compare_policy_dry_run",
+            {
+                "baseline_run_id": ctx["baseline_run_id"],
+                "candidate_run_id": ctx["candidate_run_id"],
+            },
+        )
+        traces.append(cmp_tr)
+        if cmp_tr.status == "error":
+            err_txt, error_code, lim = _format_tool_error(cmp_tr)
+            sections.append(err_txt)
+            limitations.append(lim)
+        else:
+            sections.append(_format_comparison_summary(cmp_tr.raw_payload))
+            limitations.append(
+                f"projection_status={cmp_tr.raw_payload.get('projection_status')}"
+            )
+
+    # 3. Direct bid explanation workflow
+    elif asks_explain:
+        if ctx["sku_id"] is None or ctx["search_term"] is None or ctx["decision_hour"] is None:
+            msg = (
+                "Cannot explain a bid decision without sku_id, literal search_term, "
+                "and UTC decision_hour."
+            )
+            return _build_response(
+                request=request,
+                answer=msg,
+                execution_mode="deterministic_planner",
+                provider="deterministic_planner",
+                tool_traces=[],
+                limitations=["missing_attribution_keys"],
+                error_code=None,
+            )
+        exp_tr = await _call_mcp_tool(
+            client,
+            _next_step(),
+            "explain_bid_change",
+            {
+                "sku_id": ctx["sku_id"],
+                "search_term": ctx["search_term"],
+                "decision_hour": ctx["decision_hour"],
+                "campaign_id": ctx["campaign_id"],
+                "run_id": ctx["run_id"],
+            },
+        )
+        traces.append(exp_tr)
+        if exp_tr.status == "error":
+            err_txt, error_code, lim = _format_tool_error(exp_tr)
+            sections.append(err_txt)
+            limitations.append(lim)
+        else:
+            sections.append(_format_bid_explanation_summary(exp_tr.raw_payload))
+
+    # 4. Policy comparison dry-run workflow
+    elif asks_compare:
+        if ctx["baseline_run_id"] is None or ctx["candidate_run_id"] is None:
+            msg = (
+                "Policy dry-run comparison requires both baseline_run_id and candidate_run_id. "
+                "Note: projection_status=unavailable "
+                "(observational replay has no counterfactual model)."
+            )
+            return _build_response(
+                request=request,
+                answer=msg,
+                execution_mode="deterministic_planner",
+                provider="deterministic_planner",
+                tool_traces=[],
+                limitations=["projection_status=unavailable"],
+                error_code=None,
+            )
+        cmp_tr = await _call_mcp_tool(
+            client,
+            _next_step(),
+            "compare_policy_dry_run",
+            {
+                "baseline_run_id": ctx["baseline_run_id"],
+                "candidate_run_id": ctx["candidate_run_id"],
+            },
+        )
+        traces.append(cmp_tr)
+        if cmp_tr.status == "error":
+            err_txt, error_code, lim = _format_tool_error(cmp_tr)
+            sections.append(err_txt)
+            limitations.append(lim)
+        else:
+            sections.append(_format_comparison_summary(cmp_tr.raw_payload))
+            limitations.append(
+                f"projection_status={cmp_tr.raw_payload.get('projection_status')}: "
+                f"{cmp_tr.raw_payload.get('projection_reason')}"
+            )
+
+    # 5. Campaign profitability / TACOS inquiry
+    elif asks_profit:
+        if ctx["campaign_id"] is None:
+            if asks_tacos:
+                msg = (
+                    "TACOS is unavailable (tacos_status=unavailable: total store revenue source "
+                    "is unavailable in this release). For ad-attributed ACOS/ROAS, please specify "
+                    "an explicit campaign_id."
+                )
+                return _build_response(
+                    request=request,
+                    answer=msg,
+                    execution_mode="deterministic_planner",
+                    provider="deterministic_planner",
+                    tool_traces=[],
+                    limitations=["tacos_status=unavailable"],
+                    error_code=None,
+                )
+            msg = (
+                "Cannot compute campaign profitability without an explicit campaign_id. "
+                "Please specify which campaign_id to inspect."
+            )
+            return _build_response(
+                request=request,
+                answer=msg,
+                execution_mode="deterministic_planner",
+                provider="deterministic_planner",
+                tool_traces=[],
+                limitations=["missing_campaign_id"],
+                error_code=None,
+            )
+        prof_tr = await _call_mcp_tool(
+            client,
+            _next_step(),
+            "get_campaign_profitability",
+            {
+                "campaign_id": ctx["campaign_id"],
+                "start_date": ctx["start_date"],
+                "end_date": ctx["end_date"],
+                "start_ts": ctx["start_ts"],
+                "end_ts": ctx["end_ts"],
+                "snapshot_id": ctx["snapshot_id"],
+            },
+        )
+        traces.append(prof_tr)
+        if prof_tr.status == "error":
+            err_txt, error_code, lim = _format_tool_error(prof_tr)
+            sections.append(err_txt)
+            limitations.append(lim)
+        else:
+            sections.append(_format_profitability_summary(prof_tr.raw_payload))
+            if asks_tacos:
+                limitations.append(
+                    f"tacos_status={prof_tr.raw_payload.get('tacos_status')}: "
+                    f"{prof_tr.raw_payload.get('tacos_reason')}"
+                )
+    else:
+        if asks_projection:
+            msg = (
+                "Counterfactual spend/profit projection is unavailable "
+                "(projection_status=unavailable: observational replay has no counterfactual "
+                "outcome model). Supply baseline_run_id and candidate_run_id to compare "
+                "guardrail actions factually."
+            )
+            return _build_response(
+                request=request,
+                answer=msg,
+                execution_mode="deterministic_planner",
+                provider="deterministic_planner",
+                tool_traces=[],
+                limitations=["projection_status=unavailable"],
+                error_code=None,
+            )
+        msg = (
+            "Please ask about campaign profitability (with campaign_id), spend anomalies "
+            "(with campaign_id), a bid decision trace (with sku_id, search_term, decision_hour), "
+            "or a policy dry-run comparison (with baseline_run_id and candidate_run_id)."
+        )
+        return _build_response(
+            request=request,
+            answer=msg,
+            execution_mode="deterministic_planner",
+            provider="deterministic_planner",
+            tool_traces=[],
+            limitations=["ambiguous_or_unsupported_query"],
+            error_code=None,
+        )
+
+    if asks_projection and all(t.tool_name != "compare_policy_dry_run" for t in traces):
+        lim = (
+            "Counterfactual profit/revenue projection is unavailable "
+            "(projection_status=unavailable)."
+        )
+        sections.append(lim)
+        limitations.append(lim)
+
+    return _build_response(
+        request=request,
+        answer="\n\n".join(sections),
+        execution_mode="deterministic_planner",
+        provider="deterministic_planner",
+        tool_traces=traces,
+        limitations=limitations,
+        error_code=error_code,
+    )
+
+
+def _clean_context_dict(req: AgentAskRequest) -> dict[str, Any]:
+    skip = {"question", "llm_api_key", "llm_provider", "llm_model"}
+    return {
+        k: v for k, v in req.model_dump().items() if k not in skip and v is not None
+    }
+
+
+async def _run_provider_loop(
+    client: Client[Any],
+    request: AgentAskRequest,
+    *,
+    provider: LlmProviderName,
+    api_key: str,
+    model: str,
+    http_transport: httpx.AsyncBaseTransport | None = None,
+) -> AgentAskResponse:
+    mcp_tools = await client.list_tools()
+    user_payload = {"question": request.question, "context": _clean_context_dict(request)}
+    history = init_conversation(provider, user_payload)
+    traces: list[ToolInvocationTrace] = []
+    last_error_code: str | None = None
+
+    async with httpx.AsyncClient(timeout=30.0, transport=http_transport) as http:
+        for _ in range(MAX_AGENT_STEPS):
+            turn = await invoke_provider_turn(
+                http=http,
+                provider=provider,
+                model=model,
+                api_key=api_key,
+                history=history,
+                mcp_tools=mcp_tools,
+            )
+            if not turn.tool_calls:
+                return _build_response(
+                    request=request,
+                    answer=sanitize_secret_text(turn.text, api_key),
+                    execution_mode="llm",
+                    provider=provider,
+                    model=model,
+                    tool_traces=traces,
+                    limitations=[],
+                    error_code=last_error_code,
+                )
+
+            results: list[ToolResultMessage] = []
+            for tc in turn.tool_calls:
+                if len(traces) >= MAX_AGENT_STEPS:
+                    break
+                prov = await _call_mcp_tool(client, len(traces), tc.name, tc.arguments)
+                traces.append(prov)
+                if prov.error_code:
+                    last_error_code = prov.error_code
+                results.append(
+                    ToolResultMessage(call_id=tc.call_id, name=tc.name, payload=prov.raw_payload)
+                )
+            append_tool_results(provider, history, turn.assistant_message, results)
+
+    return _build_response(
+        request=request,
+        answer=_format_traces_section_list(traces),
+        execution_mode="llm",
+        provider=provider,
+        model=model,
+        tool_traces=traces,
+        limitations=["max_steps_reached"],
+        error_code=last_error_code,
+    )
+
+
+async def investigate_question(
+    request: AgentAskRequest,
+    *,
+    settings: Settings | None = None,
+    pg_repo: PostgresRepository | None = None,
+    ch_repo: ClickHouseRepository | None = None,
+    access_context: AccessContext | None = None,
+    http_transport: httpx.AsyncBaseTransport | None = None,
+) -> AgentAskResponse:
+    """Investigate an analytics question strictly through the read-only FastMCP server."""
+    cfg = settings or get_settings()
+    mcp_server = create_mcp_server(
+        cfg,
+        pg_repo=pg_repo,
+        ch_repo=ch_repo,
+        access_context=access_context,
+    )
+
+    api_key = ""
+    if request.llm_provider != "deterministic":
+        if request.llm_api_key is not None:
+            api_key = request.llm_api_key.get_secret_value().strip()
+        elif cfg.llm_api_key is not None:
+            api_key = cfg.llm_api_key.get_secret_value().strip()
+
+    async with Client(mcp_server) as client:
+        if not api_key or request.llm_provider == "deterministic":
+            return await _run_deterministic_planner(client, request)
+
+        provider = resolve_provider_from_hint(
+            requested_provider=request.llm_provider,
+            settings_provider=cfg.llm_provider,
+            api_key=api_key,
+        )
+        raw_model = request.llm_model or cfg.llm_model
+        model = validate_provider_model(provider, raw_model)
+        try:
+            return await _run_provider_loop(
+                client,
+                request,
+                provider=provider,
+                api_key=api_key,
+                model=model,
+                http_transport=http_transport,
+            )
+        except Exception as exc:
+            sanitized_err = sanitize_secret_text(str(exc), api_key)
+            fallback = await _run_deterministic_planner(client, request)
+            flags = list(
+                dict.fromkeys(
+                    [
+                        *fallback.refusal_or_limitation_flags,
+                        f"provider_fallback:{provider}:{sanitized_err}",
+                    ]
+                )
+            )
+            return fallback.model_copy(update={"refusal_or_limitation_flags": flags})
+
+
+# Backward-compatible alias
+ask_investigator = investigate_question

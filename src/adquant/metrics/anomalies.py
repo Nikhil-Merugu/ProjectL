@@ -8,6 +8,7 @@ from uuid import UUID
 
 from adquant.config import Settings, get_settings
 from adquant.db.clickhouse import ClickHouseRepository
+from adquant.db.local_session import resolve_pg_ch
 from adquant.db.models import CampaignHourlySpendRow, SnapshotRecord, ensure_utc
 from adquant.db.postgres import PostgresRepository
 from adquant.errors import AdquantError, ErrorCode
@@ -262,10 +263,7 @@ async def detect_spend_anomalies(
     )
 
     cfg = settings or get_settings()
-    owns_pg = pg_repo is None
-    owns_ch = ch_repo is None
-    pg = pg_repo or PostgresRepository(cfg)
-    ch = ch_repo or ClickHouseRepository(cfg)
+    pg, ch, owns_pg, owns_ch = resolve_pg_ch(cfg, pg_repo=pg_repo, ch_repo=ch_repo)
 
     if owns_pg:
         await pg.open()

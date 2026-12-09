@@ -586,6 +586,26 @@ class PostgresRepository:
             )
         return _row_to_run(row)
 
+    async def list_snapshots(self, *, limit: int = 50) -> list[SnapshotRecord]:
+        pool = self._require_pool()
+        async with pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT * FROM snapshots ORDER BY created_at DESC LIMIT %s",
+                (limit,),
+            )
+            rows = await cur.fetchall()
+        return [_row_to_snapshot(row) for row in rows]
+
+    async def list_runs(self, *, limit: int = 100) -> list[RunRecord]:
+        pool = self._require_pool()
+        async with pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT * FROM run_registry ORDER BY created_at DESC LIMIT %s",
+                (limit,),
+            )
+            rows = await cur.fetchall()
+        return [_row_to_run(row) for row in rows]
+
 
 def _row_to_policy(row: dict[str, Any]) -> PolicyRecord:
     raw_cfg = row["config_json"]

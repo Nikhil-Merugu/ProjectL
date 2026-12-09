@@ -1,11 +1,15 @@
 import asyncio
 import json
 from datetime import UTC, date, datetime
+from decimal import Decimal
+from pathlib import Path
 from typing import Annotated, Literal
 from uuid import UUID
 
 import typer
 
+from adquant.agent.investigator import investigate_question
+from adquant.agent.models import AgentAskRequest
 from adquant.bidding.dry_run import run_dry_run
 from adquant.bidding.engine import BiddingRunRequest, run_bidding
 from adquant.bidding.models import DryRunRequest
@@ -16,6 +20,9 @@ from adquant.db.migrate import (
     apply_postgres_migrations,
 )
 from adquant.errors import AdquantError
+from adquant.ingest.bulksheet_exporter import export_run_bulksheet_bytes
+from adquant.ingest.csv_importer import import_tabular_snapshot
+from adquant.ingest.models import DefaultEconomicsParams
 from adquant.metrics.anomalies import DEFAULT_ANOMALY_THRESHOLD_SIGMA, detect_spend_anomalies
 from adquant.metrics.attribution import explain_bid
 from adquant.metrics.semantic_layer import get_campaign_profitability
@@ -438,6 +445,274 @@ def anomalies(
     typer.echo(json.dumps(res.model_dump(mode="json"), indent=2, sort_keys=True))
 
 
+def _run_import_tabular(
+    *,
+    report_path: Path,
+    economics_path: Path | None,
+    snapshot_label: str | None,
+    replace: bool,
+    default_price: float = 49.99,
+    default_margin_pct: float = 40.0,
+    default_inventory: int = 120,
+    default_daily_budget: float = 100.0,
+) -> None:
+    settings = get_settings()
+    if not report_path.is_file():
+        typer.echo(f"Error [INVALID_INPUT]: Report file '{report_path}' does not exist", err=True)
+        raise typer.Exit(code=1)
+    if economics_path is not None and not economics_path.is_file():
+        typer.echo(
+            f"Error [INVALID_INPUT]: Economics file '{economics_path}' does not exist", err=True
+        )
+        raise typer.Exit(code=1)
+
+    defaults = DefaultEconomicsParams(
+        default_price=Decimal(str(default_price)),
+        default_margin_pct=Decimal(str(default_margin_pct)),
+        default_inventory_units=default_inventory,
+        default_daily_budget=Decimal(str(default_daily_budget)),
+    )
+    try:
+        econ_name = (
+            economics_path.name if economics_path is not None else "sku_unit_economics.csv"
+        )
+        res = asyncio.run(
+            import_tabular_snapshot(
+                report_bytes=report_path.read_bytes(),
+                report_filename=report_path.name,
+                economics_bytes=economics_path.read_bytes() if economics_path is not None else None,
+                economics_filename=econ_name,
+                default_economics=defaults,
+                snapshot_name=snapshot_label,
+                replace=replace,
+                settings=settings,
+            )
+        )
+    except AdquantError as exc:
+        typer.echo(f"Error [{exc.code.value}]: {exc.message}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(res.model_dump(mode="json"), indent=2, sort_keys=True))
+
+
+@app.command("import-file")
+def import_file_cmd(
+    report: Annotated[
+        Path,
+        typer.Option("--report", help="Amazon SP Search Term Report path (.csv or .xlsx)."),
+    ],
+    economics: Annotated[
+        Path | None,
+        typer.Option("--economics", help="Optional SKU unit economics path (.csv or .xlsx)."),
+    ] = None,
+    snapshot_name: Annotated[
+        str | None,
+        typer.Option("--snapshot", help="Optional snapshot label."),
+    ] = None,
+    replace: Annotated[
+        bool,
+        typer.Option(
+            "--replace/--no-replace", help="Overwrite identical snapshot if already sealed."
+        ),
+    ] = True,
+    default_price: Annotated[
+        float,
+        typer.Option("--default-price", help="Fallback unit price ($) if economics omitted."),
+    ] = 49.99,
+    default_margin_pct: Annotated[
+        float,
+        typer.Option("--default-margin-pct", help="Fallback margin (%) if economics omitted."),
+    ] = 40.0,
+    default_inventory: Annotated[
+        int,
+        typer.Option("--default-inventory", help="Fallback inventory units if economics omitted."),
+    ] = 120,
+    default_daily_budget: Annotated[
+        float,
+        typer.Option(
+            "--default-daily-budget", help="Fallback daily budget ($) if economics omitted."
+        ),
+    ] = 100.0,
+) -> None:
+    """Import .csv or .xlsx Amazon Search Term Report + optional SKU economics into a snapshot."""
+    _run_import_tabular(
+        report_path=report,
+        economics_path=economics,
+        snapshot_label=snapshot_name,
+        replace=replace,
+        default_price=default_price,
+        default_margin_pct=default_margin_pct,
+        default_inventory=default_inventory,
+        default_daily_budget=default_daily_budget,
+    )
+
+
+@app.command("import-csv")
+def import_csv_cmd(
+    report: Annotated[
+        Path | None,
+        typer.Option(
+            "--report", "--search-terms", help="Amazon SP Search Term Report (.csv or .xlsx)."
+        ),
+    ] = None,
+    economics: Annotated[
+        Path | None,
+        typer.Option("--economics", help="Optional SKU unit economics (.csv or .xlsx)."),
+    ] = None,
+    snapshot_name: Annotated[
+        str | None,
+        typer.Option("--snapshot", "--name", help="Optional snapshot label."),
+    ] = None,
+    replace: Annotated[
+        bool,
+        typer.Option(
+            "--replace/--no-replace", help="Overwrite identical snapshot if already sealed."
+        ),
+    ] = True,
+) -> None:
+    """Backward-compatible alias for import-file (.csv / .xlsx)."""
+    if report is None:
+        typer.echo("Error [INVALID_INPUT]: Specify --report / --search-terms path", err=True)
+        raise typer.Exit(code=1)
+    _run_import_tabular(
+        report_path=report,
+        economics_path=economics,
+        snapshot_label=snapshot_name,
+        replace=replace,
+    )
+
+
+@app.command("export-bulksheet")
+def export_bulksheet_cmd(
+    run_id: Annotated[str, typer.Option("--run-id", help="Completed run UUID.")],
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", "--out", help="Output file path (.csv or .xlsx)."),
+    ] = None,
+    output_format: Annotated[
+        Literal["csv", "xlsx"],
+        typer.Option("--format", help="Export format: csv or xlsx."),
+    ] = "csv",
+    include_ineligible: Annotated[
+        bool,
+        typer.Option("--include-ineligible", help="Include ineligible Skipped rows."),
+    ] = False,
+) -> None:
+    """Export a completed bidding or dry-run execution into an Amazon Bulksheet (.csv / .xlsx)."""
+    settings = get_settings()
+    try:
+        parsed_run = UUID(run_id)
+    except ValueError as exc:
+        typer.echo(f"Error [INVALID_INPUT]: Invalid run UUID '{run_id}'", err=True)
+        raise typer.Exit(code=1) from exc
+
+    resolved_fmt: Literal["csv", "xlsx"] = output_format
+    if output is not None and output.suffix.lower() == ".xlsx":
+        resolved_fmt = "xlsx"
+
+    try:
+        payload, count = asyncio.run(
+            export_run_bulksheet_bytes(
+                parsed_run,
+                output_format=resolved_fmt,
+                include_ineligible=include_ineligible,
+                settings=settings,
+            )
+        )
+    except AdquantError as exc:
+        typer.echo(f"Error [{exc.code.value}]: {exc.message}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if output is not None:
+        output.write_bytes(payload)
+        typer.echo(f"[export-bulksheet] wrote {count} rows ({resolved_fmt}) to {output}")
+    elif resolved_fmt == "xlsx":
+        typer.echo("Error [INVALID_INPUT]: --output path is required when --format=xlsx", err=True)
+        raise typer.Exit(code=1)
+    else:
+        typer.echo(payload.decode("utf-8"), nl=False)
+
+
+@app.command()
+def ask(
+    question_arg: Annotated[
+        str | None,
+        typer.Argument(help="Natural-language investigation question."),
+    ] = None,
+    question_opt: Annotated[
+        str | None,
+        typer.Option("--question", "-q", help="Natural-language question (alternative flag)."),
+    ] = None,
+    snapshot_id: Annotated[
+        str | None, typer.Option("--snapshot", help="Optional sealed snapshot UUID.")
+    ] = None,
+    campaign_id: Annotated[
+        str | None, typer.Option("--campaign-id", help="Optional campaign UUID.")
+    ] = None,
+    sku_id: Annotated[str | None, typer.Option("--sku-id", help="Optional SKU ID.")] = None,
+    search_term: Annotated[
+        str | None, typer.Option("--search-term", help="Optional literal search term.")
+    ] = None,
+    decision_hour: Annotated[
+        str | None, typer.Option("--hour", help="Optional UTC decision hour.")
+    ] = None,
+    baseline_run_id: Annotated[
+        str | None, typer.Option("--baseline-run-id", help="Optional baseline run UUID.")
+    ] = None,
+    candidate_run_id: Annotated[
+        str | None, typer.Option("--candidate-run-id", help="Optional candidate run UUID.")
+    ] = None,
+    run_id: Annotated[str | None, typer.Option("--run-id", help="Optional run UUID.")] = None,
+    mode: Annotated[
+        Literal["auto", "openai", "anthropic", "gemini", "deterministic"],
+        typer.Option(
+            "--mode",
+            help="Backend mode: auto, deterministic, openai, anthropic, or gemini.",
+        ),
+    ] = "auto",
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit full structured JSON payload instead of summary table."),
+    ] = False,
+) -> None:
+    """Query the MCP-backed investigative assistant."""
+    resolved_q = (question_arg or question_opt or "").strip()
+    if not resolved_q:
+        typer.echo("Error [INVALID_INPUT]: Provide a question argument or --question", err=True)
+        raise typer.Exit(code=1)
+
+    settings = get_settings()
+    res = asyncio.run(
+        investigate_question(
+            AgentAskRequest(
+                question=resolved_q,
+                snapshot_id=snapshot_id,
+                campaign_id=campaign_id,
+                sku_id=sku_id,
+                search_term=search_term,
+                decision_hour=decision_hour,
+                baseline_run_id=baseline_run_id,
+                candidate_run_id=candidate_run_id,
+                run_id=run_id,
+                llm_provider=mode,
+            ),
+            settings=settings,
+        )
+    )
+    if as_json:
+        typer.echo(json.dumps(res.model_dump(mode="json"), indent=2, sort_keys=True))
+        return
+
+    typer.echo(f"[{res.execution_mode} | provider={res.provider}]")
+    typer.echo(res.answer)
+    if res.tool_traces:
+        typer.echo("\nMCP Tool Traces:")
+        typer.echo("Step | Tool | Status | Duration (ms)")
+        typer.echo("-----|------|--------|--------------")
+        for tr in res.tool_traces:
+            typer.echo(f"{tr.step_index} | {tr.tool_name} | {tr.status} | {tr.duration_ms:.2f}")
+
+
 @app.command()
 def mcp(
     transport: Literal["stdio", "http"] = typer.Option(
@@ -448,6 +723,25 @@ def mcp(
     from adquant.mcp.server import run_mcp_server
 
     run_mcp_server(transport=transport)
+
+
+@app.command()
+def serve(
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind host (default loopback)."),
+    port: int = typer.Option(8000, "--port", help="HTTP port for the Web UI and REST API."),
+) -> None:
+    """Start the Web UI and REST API locally (uses local session storage when DBs are offline)."""
+    import uvicorn
+
+    from adquant.db.local_session import should_use_local_session
+
+    settings = get_settings()
+    backend = "local_session" if should_use_local_session(settings) else "database"
+    typer.echo(
+        f"[serve] starting adquant at http://{host}:{port}/ "
+        f"(storage_backend={backend}, session_file={settings.session_file})"
+    )
+    uvicorn.run("adquant.api.main:app", host=host, port=port, log_level="info")
 
 
 if __name__ == "__main__":

@@ -14,6 +14,8 @@ class Settings(BaseSettings):
     )
 
     mode: Literal["local", "remote"] = "local"
+    storage_backend: Literal["auto", "database", "session"] = "auto"
+    session_file: str | None = Field(default=".adquant_local_session.json")
     default_seed: int = Field(default=42, ge=0)
     default_snapshot_id: str = Field(default="demo-v1", min_length=1)
 
@@ -49,6 +51,11 @@ class Settings(BaseSettings):
     mcp_host: str = Field(default="127.0.0.1")
     mcp_port: int = Field(default=8001, ge=1, le=65535)
     remote_auth_token: SecretStr | None = None
+
+    # Investigative AI Agent (optional; local deterministic planner used when unset)
+    llm_api_key: SecretStr | None = None
+    llm_provider: Literal["auto", "openai", "anthropic", "gemini", "grok"] = "auto"
+    llm_model: str | None = None
 
     @model_validator(mode="after")
     def validate_mode_security(self) -> "Settings":

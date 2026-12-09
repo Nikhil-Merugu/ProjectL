@@ -9,6 +9,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import numpy as np
+from numpy.typing import NDArray
 
 from adquant.bidding.estimator import derive_policy_hourly_rng
 from adquant.bidding.features import load_replay_stepper, validate_snapshot_coverage_for_interval
@@ -17,17 +18,20 @@ from adquant.bidding.models import (
     BidDivergenceItem,
     DryRunDiffReport,
     DryRunRequest,
+    ObservationalGuardrailImpact,
     PolicyConfig,
     ReplayTimings,
 )
 from adquant.bidding.policy import evaluate_policy
 from adquant.config import Settings, get_settings
 from adquant.db.clickhouse import ClickHouseRepository
+from adquant.db.local_session import resolve_pg_ch
 from adquant.db.models import (
     BidDecisionRow,
     ReplayReportRow,
     SnapshotRecord,
     canonical_json_digest,
+    ensure_utc,
 )
 from adquant.db.postgres import PostgresRepository
 from adquant.errors import AdquantError, ErrorCode
@@ -63,6 +67,7 @@ def build_diff_report(
     baseline_rows: list[BidDecisionRow],
     candidate_rows: list[BidDecisionRow],
     timings: ReplayTimings,
+    observational_guardrail_impact: ObservationalGuardrailImpact | None = None,
 ) -> DryRunDiffReport:
     """Compute deterministic baseline-vs-candidate diff report and top 20 divergences."""
     if len(baseline_rows) != len(candidate_rows):
@@ -207,6 +212,7 @@ def build_diff_report(
         candidate_triggered_histogram=dict(sorted(c_triggered.items())),
         bid_delta_summary=summary,
         top_divergences=top_20,
+        observational_guardrail_impact=observational_guardrail_impact,
         canonical_digest="0" * 64,
         timings=timings,
     )
@@ -224,10 +230,7 @@ async def run_dry_run(
     """Execute observational baseline-vs-candidate policy replay on frozen inputs."""
     t_start = time.perf_counter()
     cfg = settings or get_settings()
-    owns_pg = pg_repo is None
-    owns_ch = ch_repo is None
-    pg = pg_repo or PostgresRepository(cfg)
-    ch = ch_repo or ClickHouseRepository(cfg)
+    pg, ch, owns_pg, owns_ch = resolve_pg_ch(cfg, pg_repo=pg_repo, ch_repo=ch_repo)
 
     if owns_pg:
         await pg.open()
@@ -348,6 +351,13 @@ async def run_dry_run(
 
             baseline_rows: list[BidDecisionRow] = []
             candidate_rows: list[BidDecisionRow] = []
+            emerg_ent_hours = 0
+            soft_ent_hours = 0
+            emerg_spend_cents = 0
+            zero_conv_ent_hours = 0
+            zero_conv_cuts_vs_base = 0
+            zero_conv_spend_cents = 0
+            pct_shifts: list[NDArray[np.float64]] = []
 
             for step_idx in range(stepper.total_eval_hours):
                 hour_state = stepper.step_hour(step_idx)
@@ -370,6 +380,49 @@ async def run_dry_run(
                 b_eval = evaluate_policy(b_batch, baseline_cfg, b_rng)
                 c_eval = evaluate_policy(c_batch, candidate_cfg, c_rng)
 
+                hour_spend = stepper.step_spend_cents(step_idx)
+                days_cover = hour_state.inventory_units / np.maximum(
+                    hour_state.avg_daily_sales, 0.1
+                )
+                emerg_mask = c_eval.is_actionable & (
+                    days_cover < candidate_cfg.inventory_emergency_days
+                )
+                soft_mask = (
+                    c_eval.is_actionable
+                    & (days_cover >= candidate_cfg.inventory_emergency_days)
+                    & (days_cover < candidate_cfg.inventory_soft_days)
+                )
+                zero_conv_mask = (
+                    c_eval.is_actionable
+                    & (hour_state.clicks >= 10)
+                    & (hour_state.orders == 0)
+                    & (
+                        (c_eval.final_bids_cents.astype(np.float64) < candidate_prev_bids)
+                        | (c_eval.final_bids_cents.astype(np.float64) < stepper.initial_bid_cents)
+                    )
+                )
+                zero_conv_vs_base_mask = (
+                    c_eval.is_actionable
+                    & b_eval.is_actionable
+                    & (hour_state.clicks >= 10)
+                    & (hour_state.orders == 0)
+                    & (c_eval.final_bids_cents < b_eval.final_bids_cents)
+                )
+                both_eligible = (
+                    c_eval.is_actionable & b_eval.is_actionable & (b_eval.final_bids_cents > 0)
+                )
+                if np.any(both_eligible):
+                    b_f = b_eval.final_bids_cents[both_eligible].astype(np.float64)
+                    c_f = c_eval.final_bids_cents[both_eligible].astype(np.float64)
+                    pct_shifts.append(((c_f - b_f) / b_f) * 100.0)
+
+                emerg_ent_hours += int(np.count_nonzero(emerg_mask))
+                soft_ent_hours += int(np.count_nonzero(soft_mask))
+                emerg_spend_cents += int(np.sum(hour_spend[emerg_mask]))
+                zero_conv_ent_hours += int(np.count_nonzero(zero_conv_mask))
+                zero_conv_cuts_vs_base += int(np.count_nonzero(zero_conv_vs_base_mask))
+                zero_conv_spend_cents += int(np.sum(hour_spend[zero_conv_mask]))
+
                 baseline_prev_bids = np.where(
                     b_eval.is_actionable,
                     b_eval.final_bids_cents.astype(np.float64),
@@ -389,6 +442,22 @@ async def run_dry_run(
                     rec.to_db_row(run_id=candidate_run_id, is_dry_run=True)
                     for rec in c_eval.records
                 )
+
+            all_pct = np.concatenate(pct_shifts) if pct_shifts else np.empty(0, dtype=np.float64)
+            guardrail_impact = ObservationalGuardrailImpact(
+                zero_order_high_click_bid_cuts=zero_conv_cuts_vs_base,
+                zero_conv_high_click_lowered_entity_hours=zero_conv_ent_hours,
+                zero_conv_high_click_observed_spend_cents=zero_conv_spend_cents,
+                emergency_inventory_entity_hours=emerg_ent_hours,
+                soft_inventory_entity_hours=soft_ent_hours,
+                low_inventory_protected_hours=emerg_ent_hours + soft_ent_hours,
+                emergency_inventory_observed_spend_cents=emerg_spend_cents,
+                mean_bid_change_pct=round(float(np.mean(all_pct)), 4) if all_pct.size else 0.0,
+                median_bid_change_pct=round(float(np.median(all_pct)), 4) if all_pct.size else 0.0,
+                high_click_threshold=10,
+                emergency_days_threshold=candidate_cfg.inventory_emergency_days,
+                soft_days_threshold=candidate_cfg.inventory_soft_days,
+            )
             compute_ms = (time.perf_counter() - t_compute_start) * 1000.0
 
             t_write_start = time.perf_counter()
@@ -426,6 +495,7 @@ async def run_dry_run(
                 entity_count=stepper.entity_count,
                 baseline_rows=baseline_rows,
                 candidate_rows=candidate_rows,
+                observational_guardrail_impact=guardrail_impact,
                 timings=ReplayTimings(
                     feature_load_ms=round(feature_load_ms, 3),
                     compute_ms=round(compute_ms, 3),
@@ -520,10 +590,7 @@ async def compare_existing_dry_runs(
     """Compare two completed dry-run policy runs after verifying full compatibility."""
     t_start = time.perf_counter()
     cfg = settings or get_settings()
-    owns_pg = pg_repo is None
-    owns_ch = ch_repo is None
-    pg = pg_repo or PostgresRepository(cfg)
-    ch = ch_repo or ClickHouseRepository(cfg)
+    pg, ch, owns_pg, owns_ch = resolve_pg_ch(cfg, pg_repo=pg_repo, ch_repo=ch_repo)
 
     if owns_pg:
         await pg.open()
@@ -580,7 +647,91 @@ async def compare_existing_dry_runs(
         t_load = time.perf_counter()
         baseline_rows = await ch.read_bid_decisions(baseline_run_id)
         candidate_rows = await ch.read_bid_decisions(candidate_run_id)
+        tel = await ch.read_hourly_telemetry_arrays(
+            base_run.snapshot_id, base_run.start_ts, base_run.end_ts
+        )
+        op = await ch.read_operational_snapshots_arrays(
+            base_run.snapshot_id, base_run.start_ts, base_run.end_ts
+        )
+        eu = await ch.read_entity_universe_arrays(base_run.snapshot_id)
         load_ms = (time.perf_counter() - t_load) * 1000.0
+
+        init_bid_map: dict[tuple[UUID, str], float] = {
+            (eu.campaign_ids[i], eu.search_terms[i]): float(eu.initial_bid_cents[i])
+            for i in range(len(eu.campaign_ids))
+        }
+        spend_map: dict[tuple[datetime, UUID, str], int] = {}
+        for i in range(len(tel.hour_ts)):
+            k = (ensure_utc(tel.hour_ts[i]), tel.campaign_ids[i], tel.search_terms[i])
+            spend_map[k] = spend_map.get(k, 0) + int(tel.spend_cents[i])
+
+        cover_map: dict[tuple[datetime, str, UUID], float] = {}
+        for i in range(len(op.effective_hour_ts)):
+            inv = float(op.inventory_units[i])
+            sales = max(float(op.avg_daily_sales[i]), 0.1)
+            cover_map[(ensure_utc(op.effective_hour_ts[i]), op.sku_ids[i], op.campaign_ids[i])] = (
+                inv / sales
+            )
+
+        base_by_key: dict[tuple[datetime, UUID, str], BidDecisionRow] = {
+            (ensure_utc(b.decision_hour), b.campaign_id, b.search_term): b for b in baseline_rows
+        }
+        emerg_hrs = 0
+        soft_hrs = 0
+        emerg_spend = 0
+        zc_hrs = 0
+        zc_cuts_vs_base = 0
+        zc_spend = 0
+        stored_pct_shifts: list[float] = []
+        for row in candidate_rows:
+            if not row.is_actionable:
+                continue
+            hr = ensure_utc(row.decision_hour)
+            b_match = base_by_key.get((hr, row.campaign_id, row.search_term))
+            obs_spend = spend_map.get((hr, row.campaign_id, row.search_term), 0)
+            days_cover = cover_map.get((hr, row.sku_id, row.campaign_id))
+            if days_cover is not None:
+                if days_cover < 3.0:
+                    emerg_hrs += 1
+                    emerg_spend += obs_spend
+                elif days_cover < 14.0:
+                    soft_hrs += 1
+            init_bid = init_bid_map.get((row.campaign_id, row.search_term), row.previous_bid_cents)
+            if (
+                row.trailing_clicks >= 10
+                and row.trailing_orders == 0
+                and (
+                    float(row.final_bid_cents) < row.previous_bid_cents
+                    or float(row.final_bid_cents) < init_bid
+                )
+            ):
+                zc_hrs += 1
+                zc_spend += obs_spend
+            if b_match is not None and b_match.is_actionable and b_match.final_bid_cents > 0:
+                delta_num = float(row.final_bid_cents) - float(b_match.final_bid_cents)
+                stored_pct_shifts.append((delta_num / float(b_match.final_bid_cents)) * 100.0)
+                if (
+                    row.trailing_clicks >= 10
+                    and row.trailing_orders == 0
+                    and row.final_bid_cents < b_match.final_bid_cents
+                ):
+                    zc_cuts_vs_base += 1
+
+        pct_arr = np.asarray(stored_pct_shifts, dtype=np.float64)
+        stored_impact = ObservationalGuardrailImpact(
+            zero_order_high_click_bid_cuts=zc_cuts_vs_base,
+            zero_conv_high_click_lowered_entity_hours=zc_hrs,
+            zero_conv_high_click_observed_spend_cents=zc_spend,
+            emergency_inventory_entity_hours=emerg_hrs,
+            soft_inventory_entity_hours=soft_hrs,
+            low_inventory_protected_hours=emerg_hrs + soft_hrs,
+            emergency_inventory_observed_spend_cents=emerg_spend,
+            mean_bid_change_pct=round(float(np.mean(pct_arr)), 4) if pct_arr.size else 0.0,
+            median_bid_change_pct=round(float(np.median(pct_arr)), 4) if pct_arr.size else 0.0,
+            high_click_threshold=10,
+            emergency_days_threshold=3.0,
+            soft_days_threshold=14.0,
+        )
 
         entity_count = len({(r.campaign_id, r.search_term) for r in baseline_rows})
         t_diff = time.perf_counter()
@@ -596,6 +747,7 @@ async def compare_existing_dry_runs(
             entity_count=entity_count,
             baseline_rows=baseline_rows,
             candidate_rows=candidate_rows,
+            observational_guardrail_impact=stored_impact,
             timings=ReplayTimings(
                 feature_load_ms=round(load_ms, 3),
                 compute_ms=0.0,

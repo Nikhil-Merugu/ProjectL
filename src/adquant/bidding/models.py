@@ -272,6 +272,27 @@ class ReplayTimings(BaseModel):
     total_ms: float
 
 
+class ObservationalGuardrailImpact(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    zero_order_high_click_bid_cuts: int = 0
+    zero_conv_high_click_lowered_entity_hours: int = 0
+    zero_conv_high_click_observed_spend_cents: int = 0
+    emergency_inventory_entity_hours: int = 0
+    soft_inventory_entity_hours: int = 0
+    low_inventory_protected_hours: int = 0
+    emergency_inventory_observed_spend_cents: int = 0
+    mean_bid_change_pct: float = 0.0
+    median_bid_change_pct: float = 0.0
+    high_click_threshold: int = 10
+    emergency_days_threshold: float = 3.0
+    soft_days_threshold: float = 14.0
+    attribution_note: str = (
+        "Factual exposure on historical logs only; not predicted future spend "
+        "or counterfactual revenue."
+    )
+
+
 class DryRunDiffReport(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -294,6 +315,7 @@ class DryRunDiffReport(BaseModel):
     candidate_triggered_histogram: dict[str, int]
     bid_delta_summary: BidDeltaSummary
     top_divergences: list[BidDivergenceItem]
+    observational_guardrail_impact: ObservationalGuardrailImpact | None = None
     projected_spend_delta_cents: None = None
     projected_profit_delta_cents: None = None
     projection_status: Literal["unavailable"] = "unavailable"

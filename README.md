@@ -1,116 +1,170 @@
-# adquant
+# adquant — Deterministic Hourly Algorithmic Bidding, Observational Replay & Auditable MCP Analytics
 
-**Deterministic hourly algorithmic bidding, observational policy replay, and auditable financial analytics engine.**
+**Upload an Amazon Search Term Report &rarr; Compare Bayesian Bidding Policies (`v1` vs `v2`) &rarr; Export a Ready-to-Upload Seller Central Bulksheet &rarr; Interrogate Every Bid Decision via Read-Only MCP Tools.**
 
-> **Important Scope Statement:** `adquant` is a local **research and recommendation engine** modeled on an Amazon Sponsored Products-style domain (USD only). It is **not** an integrated Amazon/Meta live bid-execution platform and performs zero external advertising mutations.
+> `adquant` is a strict **research and recommendation engine** — it persists mathematical audit traces and Seller Central bulksheets while executing zero external advertising API mutations. Counterfactual outcome models and store-wide TACOS are explicitly gated (`projection_status: "unavailable"`, `tacos_status: "unavailable"`).
 
 ---
 
-## Prerequisites & Environment Setup
+## Visual Product Walkthrough
 
-- **Python:** `3.12+` (`.python-version` pinned to `3.12`)
-- **Package Manager:** [`uv`](https://docs.astral.sh/uv/)
-- **Data Plane (for full live-stack mode):** Docker + Docker Compose (or native PostgreSQL 16.6 + ClickHouse 24.11)
+Screenshots of the running single-file web dashboard (`docs/screenshots/`):
 
-Copy `.env.example` to `.env` if customizing local loopback settings (all defaults bind strictly to `127.0.0.1` with synthetic-data-only credentials):
+| 1. Landing Overview | 2. BYOK Session Setup |
+|---|---|
+| ![Landing overview page](docs/screenshots/01-landing-overview.png) | ![BYOK session setup with provider picker](docs/screenshots/02-byok-session-setup.png) |
+| **3. Two-Choice Column Mapping** (Manual or LLM-based) | **4. Observational Policy Replay (`v1` vs `v2`)** |
+| ![Mapping strategy choice card](docs/screenshots/04-two-choice-column-mapping.png) | ![Policy replay results with divergence table](docs/screenshots/05-policy-replay-results.png) |
+| **5. Guardrail Histograms (`v1` vs `v2`)** | **6. Bid Recommendations & Audit Inspector** |
+| ![Baseline and candidate guardrail histograms](docs/screenshots/06-policy-diff-guardrails.png) | ![Bid audit table with bulksheet export](docs/screenshots/07-bid-audit-inspector.png) |
 
-| Setting | Default (`.env.example`) | Purpose |
-|---|---|---|
-| `ADQUANT_MODE` | `local` | Loopback synthetic mode (`remote` requires `ADQUANT_REMOTE_AUTH_TOKEN`) |
-| `ADQUANT_DEFAULT_SEED` | `42` | Deterministic `PCG64` root seed |
-| `ADQUANT_PG_DSN` | `postgresql://adquant_app:adquant_app@127.0.0.1:5432/adquant` | Control-plane runtime role |
-| `ADQUANT_PG_MIGRATE_DSN` | `postgresql://adquant_migrate:adquant_migrate@127.0.0.1:5432/adquant` | Control-plane DDL migration role |
-| `ADQUANT_CH_HOST` / `PORT` | `127.0.0.1` / `8123` | ClickHouse HTTP interface |
-| `ADQUANT_CH_INGEST_USER` | `adquant_ch_ingest` | Analytical write/ingest role |
-| `ADQUANT_CH_ANALYTICS_USER` | `adquant_ch_analytics_ro` | Strict read-only analytics & MCP role |
-| `ADQUANT_API_HOST` / `PORT` | `127.0.0.1` / `8000` | FastAPI REST service |
-| `ADQUANT_MCP_HOST` / `PORT` | `127.0.0.1` / `8001` | FastMCP Streamable HTTP service |
+**7. Ask Clara — Grounded MCP Investigator Answer with Tool Provenance**
 
-Install dependencies:
+![Ask Clara answer showing MCP tool-call provenance pills and a grounded bid trace](docs/screenshots/08-ask-clara-mcp-answer.png)
+
+Launch the zero-build interactive dashboard (`FastAPI` + `Tailwind` + `Alpine.js`) at `http://127.0.0.1:8000/`:
 
 ```bash
-uv sync --locked
+uv run uvicorn adquant.api.main:app --host 127.0.0.1 --port 8000
 ```
 
+Click **"Load Bundled 34-Day Example"** on the first tab (`examples/amazon_search_term_report.csv` + `examples/sku_unit_economics.csv`) to test thin-data shrinkage, `<3d` emergency stockout throttling, zero-conversion high-click bid reductions, Seller Central bulksheet export, and MCP attribution Q&A in 15 seconds.
+
 ---
 
-## Three-Command Quickstart (Live Docker Stack)
+## Three-Command Quickstart
 
 ```bash
-# 1. Start PostgreSQL 16, ClickHouse 24.11, run one-shot SQL migrations, and boot API + MCP
+# 1. Start PostgreSQL 16 + ClickHouse and run ordered SQL migrations automatically
 docker compose up -d
 
-# 2. Seed and seal the deterministic demo dataset (10 SKUs, 40 campaigns, 2,000 entities,
-#    30 eval + 30 warm-up days anchored at 2026-06-01T00:00:00Z, seed=42, immutable v1 & v2)
-uv run adquant seed
+# 2. Generate and seal a deterministic synthetic warehouse dataset (or import seller CSVs)
+uv run adquant seed --profile tiny --seed 42
 
-# 3. Run recursive observational policy replay (v1 vs v2) and inspect the deterministic diff
+# 3. Replay baseline (v1) vs candidate (v2) policies over frozen historical snapshots
 uv run adquant dry-run --baseline v1 --candidate v2
 ```
 
-### Zero-Docker Walkthrough (No Containers Required)
+### Zero-Docker Local Walkthrough (Native Postgres/ClickHouse or Offline Suite)
 
-Reviewers without Docker can execute the complete 10-step demonstration in memory against the real FastAPI app, FastMCP client, and deterministic simulator:
+- **With native local PostgreSQL 16 (`5432`) + ClickHouse (`8123`):** run `uv run adquant migrate` once, start the Web UI & REST server via `uv run uvicorn adquant.api.main:app --host 127.0.0.1 --port 8000`, and open `http://127.0.0.1:8000/` to click **Load Sample Amazon Report (`examples/`)**, inspect stage-by-stage guardrail traces, download Seller Central `.csv`/`.xlsx` bulksheets, or query **Ask Clara** (`deterministic_planner` works out of the box with zero external LLM keys).
+- **Without running any database server (zero Docker / offline verification):** run `uv run pytest -v` (all unit, transport, CSV/XLSX ingest, ASGI integration, concurrency recovery, and 16 AI faithfulness evals run cleanly via ASGI + in-memory typed adapters, while live-DB tests opt in explicitly via `ADQUANT_RUN_DB_TESTS=1`).
+
+### Real Amazon Seller CSV & Bulksheet CLI Workflow
 
 ```bash
-uv run python scripts/demo_walkthrough.py --mode in-memory --profile tiny
+# Import an Amazon SP Search Term Report (.csv or .xlsx) + optional SKU unit economics
+uv run adquant import-file \
+  --report examples/amazon_search_term_report.csv \
+  --economics examples/sku_unit_economics.csv
+
+# Replay v1 vs v2 and export a Seller Central Bulksheet (.csv or .xlsx)
+uv run adquant dry-run --baseline v1 --candidate v2
+uv run adquant export-bulksheet --run-id <candidate_run_id> --output bulksheet.xlsx --format xlsx
+
+# Investigate anomalies, profitability, or guardrail traces through the read-only FastMCP server
+uv run adquant ask --question "Compare policy v1 and v2 dry-run impact" \
+  --baseline-run-id <baseline_run_id> --candidate-run-id <candidate_run_id>
 ```
 
 ---
 
-## Architecture & Public Contracts
+## Architecture & Guardrail Pipeline
 
-### Dual-Plane Storage Separation
-- **PostgreSQL 16 (Control Plane — `migrations/postgres/001_init.sql`):**
-  Stores `skus`, `campaigns`, immutable `policies` (`v1` & `v2`, protected by trigger `trg_policies_immutable`), immutable sealed `snapshots` (`trg_snapshots_sealed_immutable`), and `run_registry` (enforcing a DB-level single-active-job lock `uq_run_registry_single_active`).
-- **ClickHouse 24.11 (Analytics & Audit Plane — `migrations/clickhouse/001_init.sql`):**
-  Stores `entity_universe`, sparse `hourly_telemetry`, frozen hourly `operational_snapshots`, `snapshot_shocks`, `bid_decision_log` (stage-by-stage mathematical & guardrail traces), and `replay_reports`. All analytical queries use `{param:Type}` binding and native-grain CTE pre-aggregation to prevent join multiplication.
+Full architecture specifications live in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
-### Pure Vectorized Bidding & Guardrail Pipeline (`src/adquant/bidding/`)
-1. **Hierarchical Beta-Binomial CVR (`estimator.py`):** 30-day trailing window (`[H-30d, H)`), 4-tier fallback (`(sku_id, cluster_id)` -> `sku_id` -> dataset-wide -> `0.05`) clamped to `[1e-6, 0.999999]`, `posterior_mean` default or deterministic `PCG64` `thompson_sampling`.
-2. **Value-Based Raw Bid (`policy.py`):** `raw_bid_cents = selected_cvr * aov_cents * margin_fraction * target_profit_factor` with strict invalid-financial-input rejection.
-3. **Safety Guardrail Pipeline (`guardrails.py`):** `Raw bid -> Inventory (soft <14d, emergency <3d) -> Budget pacing (>1.25x expected fraction -> 0.85x dampener) -> Delta limits (±20%) -> Absolute bounds [10, 500] cents -> Half-up integer cent rounding`. Emergency inventory and triggered budget breakers bypass the lower delta limit; every bypassed constraint and triggered reason is recorded in execution order.
-
-### REST API Routes (`src/adquant/api/main.py`)
-- `POST /v1/bidding/run` — Synchronous single-hour bid recommendation & audit persistence (`409 EXECUTION_CONFLICT` if a job is active).
-- `POST /v1/dry-run` — Synchronous observational policy replay returning `DryRunDiffReport` (`projection_status: "unavailable"`).
-- `GET /v1/metrics/profitability` — Exact `Decimal` ACOS, ROAS, effective CPC, and historical-margin contribution profit (`tacos_status: "unavailable"`).
-- `GET /v1/attribution/explain` — Exact stored decision trace reconstruction (`409 AMBIGUOUS_ATTRIBUTION` on multi-match collisions).
-- `GET /v1/metrics/anomalies` — 14-day same-UTC-hour population-stddev anomaly detection (`> 2.5σ`, positive deviations only) with non-causal audit context.
-- `GET /v1/dry-run/compare` — Deterministic comparison of two completed, compatible dry-run policy runs (`409 INCOMPATIBLE_RUNS` otherwise).
-- `GET /health/live` & `GET /health/ready` — Liveness and dual-database schema readiness probes.
-
-### Read-Only FastMCP Tools (`src/adquant/mcp/server.py`)
-Exposes **exactly 4 read-only tools** over `stdio` (`adquant mcp --transport stdio`, stderr-only logging) and Streamable HTTP (`adquant mcp --transport http`, remote bearer auth when `ADQUANT_MODE=remote`):
-1. `get_campaign_profitability`
-2. `explain_bid_change`
-3. `detect_spend_anomalies`
-4. `compare_policy_dry_run`
-
-### CLI Commands (`src/adquant/cli.py`)
-`migrate`, `seed`, `run`, `dry-run`, `profitability`, `explain-bid`, `anomalies`, `mcp`.
-
----
-
-## Quality Gates & Benchmarks
-
-```bash
-uv run ruff check .
-uv run mypy --strict src/
-uv run pytest -v
+```mermaid
+flowchart LR
+    CSV["Amazon Search Term CSV\n+ SKU Economics CSV"] --> PG["PostgreSQL 16\n(Policies, Snapshots, Run Locks)"]
+    SYN["PCG64 Generator"] --> PG
+    CSV & SYN --> CH["ClickHouse OLAP\n(Entity Universe, Telemetry,\nOperational Snapshots, Audit Log)"]
+    PG & CH --> ENG["Vectorized float64 Engine\n(Bayesian Shrinkage + Guardrail LUT)"]
+    ENG -->|"Chunked Write + SHA-256 Checksum"| CH
+    CH & PG --> UI["FastAPI + Alpine.js UI\n+ Bulksheet CSV Exporter"]
+    CH & PG --> MCP["Read-Only FastMCP Server\n(4 Approved Tools)"]
+    MCP <--> AI["Ask Clara AI Investigator\n(OpenAI / Anthropic / Gemini / Grok / Offline Planner)"]
 ```
 
-Measured scale benchmarks (`one_hour_full_50k`, `replay_30d_demo_1_44m`, `replay_30d_full_36m`, and `replay_90d_full_108m` up to **108,000,000 decisions/policy**) and exact reproduction commands are documented in [BENCHMARKS.md](BENCHMARKS.md).
+### Precedence-Safe Guardrail Cascade
+
+```mermaid
+flowchart TD
+    EB["Hierarchical Empirical-Bayes CVR\nCluster -> SKU -> Dataset -> 0.05\nalpha0 = prior * M, beta0 = (1-prior) * M"] --> RAW["Value Bid = CVR * AOV * Margin * ProfitFactor"]
+    RAW --> INV{"Inventory Cover\ndays = units / max(sales, 0.1)"}
+    INV -->|"days < 3"| EM["Emergency: min_bid (10c)\nFlag LOWER_DELTA_BYPASS"]
+    INV -->|"3 <= days < 14"| SOFT["Soft Scale: bid * (days / 14)\nINVENTORY_THROTTLE"]
+    INV -->|"days >= 14"| BUD{"Budget Pacing\nspend / budget > 1.25 * (H/24)"}
+    EM & SOFT --> BUD
+    BUD -->|"Triggered"| DAMP["bid = min(bid, prev) * 0.85\nBUDGET_CIRCUIT_BREAKER\n+ LOWER_DELTA_BYPASS"]
+    BUD -->|"Normal"| CAP{"+/- 20% Delta Cap\nBypass Lower Cap if Flagged"}
+    DAMP --> CAP
+    CAP --> BND["Clamp [10c, 500c] & Round Half-Up -> Final Bid"]
+```
 
 ---
 
-## Known Limitations & Release Boundaries
+## Read-Only FastMCP Tools & AI Boundary
 
-All initial-release boundaries are deliberate and enforced in code (see [docs/decisions.md](docs/decisions.md)):
+The MCP server (`uv run adquant mcp --transport stdio|http`) exposes **4 read-only analytical tools** with strict input validation, zero raw SQL access, and explicit uncertainty/ambiguity refusals:
 
-1. **Observational Replay Only (No Counterfactual Model):** `DryRunDiffReport` always returns `projected_spend_delta_cents: null`, `projected_profit_delta_cents: null`, `projection_status: "unavailable"`, and `projection_reason: "Observational replay has no counterfactual outcome model"`. Historical clicks and conversions do not respond to replayed bids.
-2. **TACOS Unavailable:** `ProfitabilityResult` always returns `tacos: null` and `tacos_status: "unavailable"` because non-ad-attributed organic store revenue is out of scope.
-3. **Recommendation-Only & Manual Execution:** No external Amazon/Meta ad-platform API mutations, no external credentials, and no automatic cron scheduler are included in this release.
-4. **Bernoulli Synthetic Conversion Model:** Synthetic telemetry enforces `0 <= orders <= clicks` (0 or 1 conversion per click), documented as a synthetic simplification.
-5. **Deterministic RNG Envelope:** `PCG64` random-stream bit-identity holds within the pinned Python, NumPy, and OS environment documented in [BENCHMARKS.md](BENCHMARKS.md).
-6. **Live-Container Integration Tests:** Database-backed integration tests (`tests/integration/test_data_plane.py`, `test_seed_tiny.py`, `test_phase5_db_execution.py`) automatically skip when Docker PostgreSQL/ClickHouse are unreachable and run automatically when `docker compose up -d` is active.
+| MCP Tool | Purpose | Strict Safety Guarantee |
+|---|---|---|
+| `get_campaign_profitability` | Exact `Decimal` spend, revenue, contribution profit, ACOS, ROAS, CPC | `tacos_status: "unavailable"` when store revenue is absent |
+| `explain_bid_change` | Exact posterior inputs + stage-by-stage guardrail trace | Refuses multi-campaign matches with `409 AMBIGUOUS_ATTRIBUTION` |
+| `detect_spend_anomalies` | Positive z-score spikes against 14-day same-hour baselines | Marks matched decision reasons as audit context, not causation |
+| `compare_policy_dry_run` | Compares two completed, aligned `dry_run_policy` runs | Enforces `projection_status: "unavailable"` (no fabricated elasticity) |
+
+---
+
+## Benchmarks & Honest Reporting
+
+Two-tier reproducible benchmarks (`2` warm-up runs discarded + `10` measured repetitions; see [`BENCHMARKS.md`](BENCHMARKS.md)):
+
+| Tier & Workload | Scope | p50 (ms) | p95 (ms) | Throughput |
+|---|---|---:|---:|---:|
+| `one_hour_full_50k` | Tier A: 50k entities x 1h + full audit records | 3,226.78 | 4,063.67 | 15,495.3 dec/s |
+| `replay_30d_demo_1_44m` | Tier A: 2k entities x 720h x 2 policies | 1,339.83 | 1,516.04 | 2,149,526.4 dec/s |
+| `replay_30d_full_36m` | Tier A: 50k entities x 720h x 2 policies | 35,179.95 | 47,632.89 | 2,046,620.3 dec/s |
+| `replay_90d_full_108m` | Tier A: 50k entities x 2,160h x 2 policies | 84,052.38 | 135,531.27 | 2,569,826.1 dec/s |
+| Loopback `GET /health/ready` | Tier B Loopback ASGI (10 parallel workers, zero DB I/O) | 6.01 | 8.94 | 116.4 req/s |
+| Loopback `GET /v1/metrics/profitability` | Tier B Loopback ASGI (10 parallel workers, zero DB I/O) | 7.69 | 10.74 | 130.0 req/s |
+| Loopback `POST /v1/agent/ask` | Tier B Loopback ASGI (10 parallel workers, zero DB I/O) | 34.43 | 50.21 | 29.3 req/s |
+| Live PostgreSQL 16 + ClickHouse E2E | Tier B Live DB (`50k` CH read/insert, `POST /v1/bidding/run`) | — | — | `not_run_on_host` (`5432`/`8123` offline) |
+
+> **Tier Separation:** Tier A measures CPU & memory compute throughput strictly in-memory; Tier B isolates loopback ASGI concurrency (`10` parallel `httpx` workers) cleanly from live PostgreSQL 16 + ClickHouse database I/O (`not_run_on_host` when `127.0.0.1:5432`/`8123` are not listening; run `uv run python scripts/benchmark.py --tier-b-only --warmup 2 --repeats 10 --write-md BENCHMARKS.md` when services are active).
+
+---
+
+## Implemented Feature Phases (Phases 11–13)
+
+- **Phase 11.1 — Inbound Amazon CSV/XLSX Importer, Outbound Seller Central Bulksheet Exporter, Observational Guardrail Impact Summary, and Single-File Web Dashboard**
+  - `src/adquant/ingest/csv_importer.py` & `bulksheet_exporter.py`: Deterministic `.csv`/`.xlsx` ingestion with Quick Economics Defaults, sealed SHA-256 snapshots, and Seller Central-ready `.csv`/`.xlsx` bulksheet export.
+  - Observational guardrail impact summary (`zero_conv_high_click_observed_spend_cents`, `emergency_inventory_entity_hours`, `mean_bid_change_pct`) surfaced in replay diffs and the light-mode single-file Web UI (`src/adquant/api/static/index.html`).
+- **Phase 11.2 — MCP-Powered Investigative AI Assistant (Ask Clara) & 16-Case Faithfulness Evals**
+  - `src/adquant/agent/investigator.py`: Bounded multi-step investigator (`MAX_AGENT_STEPS = 5`) strictly backed by read-only FastMCP tools with grounding-gate verification of cited dollar amounts, percentages, and reason codes.
+  - `tests/eval/test_phase11_agent_eval.py`: 16 named end-to-end faithfulness evaluations covering intent routing, verbatim numeric grounding, and strict refusal behavior.
+- **Phase 11.3 — Multi-Repetition Two-Tier Benchmarks (`p50`/`p95`), Production Concurrency/Recovery Tests, and Final GitHub Presentation & Architecture Diagrams**
+  - `scripts/benchmark.py` & `BENCHMARKS.md`: 2 warm-up + 10 measured repetitions across Tier A (in-memory vectorized compute up to 108M decisions) and Tier B (10-worker loopback ASGI concurrency & live DB benchmarks).
+  - `tests/integration/test_phase11_production_validation.py`: Concurrent write lock conflict (`409 EXECUTION_CONFLICT`) with lock-free parallel reads, partial-write crash recovery, and cross-format canonical digest parity.
+  - `docs/ARCHITECTURE.md` & `docs/screenshots/`: Complete architecture documentation and real UI screenshots of the final dashboard.
+- **Phase 12 — BYOK Multi-Provider Gate, Chat-First File Traversal, and Inline MCP Audit Workspace**
+  - `src/adquant/agent/providers.py` & `src/adquant/api/static/index.html`: Zero-persistence Bring-Your-Own-Key (BYOK) onboarding gate supporting Google Gemini (`gemini-3.5-flash-lite`, `gemini-2.5-pro`, `gemini-2.5-flash`), OpenAI, Anthropic Claude, xAI Grok, and Offline Deterministic Mode (`sessionStorage`-only keys transmitted via per-request `X-LLM-API-Key` headers).
+  - Application overview landing page, chat-first file upload & inspection workflow, formatted Markdown output rendering, and inline MCP tool-trace provenance cards.
+- **Phase 13 — Two-Choice Column Mapping (Manual vs. LLM-Based Semantic Mapper) & Local Session Storage**
+  - `src/adquant/agent/schema_mapper.py` & `POST /v1/ingest/inspect`: On file upload, users choose between **Manual Column Mapping** (`X-Mapping-Mode: manual`, zero LLM calls) or **LLM-Based Semantic Mapping** (agent & tools infer canonical fields from headers + 3 sample rows with confidence scores, rationales, and invariant checks) before confirming and running.
+  - `src/adquant/db/local_session.py`: Automatic zero-Docker local session storage fallback when PostgreSQL/ClickHouse are offline.
+
+---
+
+## Verification & Quality Gates
+
+```bash
+uv run ruff check .          # 0 lint errors
+uv run mypy --strict src/   # 0 strict type errors across 44 source files
+uv run pytest -v            # 132 passed offline (+ 5 live-DB tests gated on ADQUANT_RUN_DB_TESTS=1)
+```
+
+- **Multi-Format Ingestion & Parity (`tests/unit/test_phase11_ingest.py`):** Parameterized UTF-8 BOM `.csv` vs `.xlsx` identical `SnapshotSealSummary` checksums, single-file Search Term Report upload with Quick Economics Defaults, legacy `.xls` rejection, `.csv` vs `.xlsx` Seller Central bulksheet USD precision, and remote `AccessContext` filtering.
+- **Productization & CSV E2E (`tests/unit/test_phase11_productization.py`):** CSV bundle import (`examples/amazon_search_term_report.csv` + `examples/sku_unit_economics.csv`), multi-unit order clamping warning, `v1` vs `v2` observational guardrail impact (`zero_order_high_click_bid_cuts`, `low_inventory_protected_hours`, `mean_bid_change_pct`), paginated decision filtering, bulksheet download, and Alpine UI rendering.
+- **AI Agent Faithfulness Evals (`tests/eval/test_phase11_agent_eval.py`):** 16 named end-to-end evals covering intent routing (6 cases), verbatim `Decimal`/regex zero-hallucination checks (6 cases), and `AMBIGUOUS_ATTRIBUTION` / `tacos_status` / `projection_status` refusals (4 cases).
+- **Production Validation & Concurrency (`tests/integration/test_phase11_production_validation.py`):** `409 EXECUTION_CONFLICT` under concurrent writes while 10 parallel reads succeed lock-free with identical `Decimal` outputs, partial-write crash recovery (`failed` + `INCOMPATIBLE_RUNS` + zero duplicate row inflation), and bit-identical canonical replay digests across `.csv`, `.xlsx`, and seeded snapshots.

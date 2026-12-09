@@ -531,12 +531,14 @@ async def test_mcp_read_only_tool_inventory() -> None:
     async with Client(server) as client:
         tools = await client.list_tools()
         names = {t.name for t in tools}
-        assert len(tools) == 4
+        assert len(tools) == 6
         assert names == {
             "get_campaign_profitability",
             "explain_bid_change",
             "detect_spend_anomalies",
             "compare_policy_dry_run",
+            "inspect_uploaded_report",
+            "propose_spreadsheet_schema",
         }
     _ = snap
 
@@ -721,7 +723,7 @@ async def test_cross_transport_parity_service_rest_http_mcp_and_stdio_mcp() -> N
         http_transport = StreamableHttpTransport(url=f"http://127.0.0.1:{port}/mcp")
         async with Client(http_transport) as mcp_http:
             tools = await mcp_http.list_tools()
-            assert len(tools) == 4
+            assert len(tools) == 6
 
             h_prof = _extract_mcp_payload(
                 await mcp_http.call_tool(
@@ -835,7 +837,7 @@ async def test_cross_transport_parity_service_rest_http_mcp_and_stdio_mcp() -> N
         )
         async with Client(stdio_transport) as mcp_stdio:
             stdio_tools = await mcp_stdio.list_tools()
-            assert len(stdio_tools) == 4
+            assert len(stdio_tools) == 6
             s_prof = _extract_mcp_payload(
                 await mcp_stdio.call_tool(
                     "get_campaign_profitability",

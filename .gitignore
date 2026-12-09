@@ -24,3 +24,6 @@ htmlcov/
 .DS_Store
 Thumbs.db
 ~$*
+
+# Local zero-Docker session persistence
+.adquant_local_session.json*

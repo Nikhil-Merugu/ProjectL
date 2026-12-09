@@ -1,0 +1,5 @@
+campaign_name,sku_id,price,cogs,fba_fee,inventory_units,avg_daily_sales,daily_budget,initial_bid
+SP - Espresso Grinder Pro,SKU-GRINDER-PRO,149.99,48.00,12.50,24,11.0,180.00,1.20
+SP - Ceramic Pour Over Kit,SKU-POUROVER-02,54.99,16.50,7.20,96,10.0,120.00,0.95
+SP - Stainless Milk Pitcher,SKU-PITCHER-03,28.99,7.40,5.10,650,14.0,95.00,0.75
+SP - Insulated Carafe 32oz,SKU-CARAFE-04,44.99,13.20,6.80,480,12.0,110.00,0.85

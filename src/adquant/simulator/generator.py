@@ -7,6 +7,7 @@ from uuid import UUID
 
 from adquant.config import Settings
 from adquant.db.clickhouse import ClickHouseRepository
+from adquant.db.local_session import resolve_pg_ch
 from adquant.db.models import (
     HourlyTelemetryRow,
     OperationalSnapshotRow,
@@ -139,22 +140,27 @@ async def seed_dataset(
     profile_name: ProfileName = "demo",
     root_seed: int = 42,
     replace: bool = False,
+    pg_repo: PostgresRepository | None = None,
+    ch_repo: ClickHouseRepository | None = None,
 ) -> SeedResult:
     """Generate, stream, verify, and seal a deterministic synthetic snapshot."""
     profile = get_profile(profile_name)
     snapshot_id = derive_snapshot_id(profile.name, root_seed)
 
-    pg_repo = PostgresRepository(settings)
-    ch_repo = ClickHouseRepository(settings)
-    await pg_repo.open()
-    ch_repo.open()
+    pg_resolved, ch_resolved, owns_pg, owns_ch = resolve_pg_ch(
+        settings, pg_repo=pg_repo, ch_repo=ch_repo
+    )
+    if owns_pg:
+        await pg_resolved.open()
+    if owns_ch:
+        ch_resolved.open()
 
     try:
-        await verify_default_policies(pg_repo)
+        await verify_default_policies(pg_resolved)
         await prepare_snapshot_slot(
             settings=settings,
-            pg_repo=pg_repo,
-            ch_repo=ch_repo,
+            pg_repo=pg_resolved,
+            ch_repo=ch_resolved,
             snapshot_id=snapshot_id,
             profile=profile,
             root_seed=root_seed,
@@ -164,17 +170,17 @@ async def seed_dataset(
         plan = build_entity_universe(profile, snapshot_id, root_seed)
         schedule = build_shock_schedule(profile, plan, root_seed)
 
-        await pg_repo.upsert_skus(plan.skus)
-        await pg_repo.upsert_campaigns(plan.campaigns)
+        await pg_resolved.upsert_skus(plan.skus)
+        await pg_resolved.upsert_campaigns(plan.campaigns)
 
-        eu_ver = await ch_repo.insert_entity_universe(snapshot_id, plan.entity_rows)
-        op_ver = await ch_repo.stream_operational_snapshots(
+        eu_ver = await ch_resolved.insert_entity_universe(snapshot_id, plan.entity_rows)
+        op_ver = await ch_resolved.stream_operational_snapshots(
             snapshot_id,
             iter_operational_snapshot_batches(
                 profile, plan, schedule, batch_size=settings.ch_batch_size
             ),
         )
-        tel_ver = await ch_repo.stream_hourly_telemetry(
+        tel_ver = await ch_resolved.stream_hourly_telemetry(
             snapshot_id,
             iter_sparse_telemetry_batches(
                 profile, plan, schedule, root_seed, batch_size=settings.ch_batch_size
@@ -193,7 +199,7 @@ async def seed_dataset(
             )
             for s in schedule.recorded_shocks
         ]
-        shock_ver = await ch_repo.insert_snapshot_shocks(snapshot_id, shock_rows)
+        shock_ver = await ch_resolved.insert_snapshot_shocks(snapshot_id, shock_rows)
 
         combined_checksum = compute_combined_snapshot_checksum(
             entity_checksum=eu_ver.checksum,
@@ -215,7 +221,7 @@ async def seed_dataset(
             "shocks": schedule.to_manifest(),
         }
         await seal_seeded_snapshot(
-            pg_repo=pg_repo,
+            pg_repo=pg_resolved,
             snapshot_id=snapshot_id,
             entity_count=eu_ver.verified_rows,
             telemetry_row_count=tel_ver.verified_rows,
@@ -240,5 +246,7 @@ async def seed_dataset(
             checksum=combined_checksum,
         )
     finally:
-        ch_repo.close()
-        await pg_repo.close()
+        if owns_ch:
+            ch_resolved.close()
+        if owns_pg:
+            await pg_resolved.close()

@@ -1,0 +1,1583 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>adquant — Ask Clara &amp; Deterministic Bidding Workspace</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'ui-sans-serif', 'system-ui', 'sans-serif'],
+            mono: ['JetBrains Mono', 'ui-monospace', 'SFMono-Regular', 'monospace'],
+          },
+        },
+      },
+    };
+  </script>
+  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js"></script>
+  <style>
+    body { background-color: #f6f8fc; color: #0f172a; }
+    .adq-prose p { margin-bottom: 0.65rem; }
+    .adq-prose p:last-child { margin-bottom: 0; }
+    .adq-prose h2 { font-size: 0.95rem; font-weight: 700; color: #0f172a; margin: 0.9rem 0 0.4rem; }
+    .adq-prose h3 { font-size: 0.875rem; font-weight: 600; color: #1e293b; margin: 0.75rem 0 0.35rem; }
+    .adq-prose ul { list-style-type: disc; padding-left: 1.25rem; margin: 0.45rem 0 0.75rem; }
+    .adq-prose ol { list-style-type: decimal; padding-left: 1.25rem; margin: 0.45rem 0 0.75rem; }
+    .adq-prose li { margin-bottom: 0.25rem; }
+    .adq-prose table { width: 100%; border-collapse: collapse; margin: 0.65rem 0; font-size: 0.78rem; }
+    .adq-prose th { background: #f1f5f9; color: #334155; font-weight: 600; text-align: left; padding: 0.45rem 0.65rem; border: 1px solid #e2e8f0; }
+    .adq-prose td { padding: 0.42rem 0.65rem; border: 1px solid #e2e8f0; color: #1e293b; }
+    .adq-prose tr:nth-child(even) td { background: #f8fafc; }
+    .adq-prose blockquote { border-left: 3px solid #6366f1; background: #eef2ff; padding: 0.5rem 0.75rem; border-radius: 0 0.5rem 0.5rem 0; margin: 0.5rem 0; color: #312e81; }
+  </style>
+</head>
+<body class="bg-[#f6f8fc] text-slate-900 min-h-screen antialiased font-sans" x-data="adquantChatApp()" x-init="bootstrap()">
+
+  <!-- VIEW 0: APPLICATION OVERVIEW LANDING PAGE -->
+  <section x-show="(!introDismissed && !sessionConfigured) || showOverview"
+           class="fixed inset-0 z-50 bg-gradient-to-br from-[#f6f8fc] via-white to-indigo-50/60 flex items-center justify-center p-4 sm:p-8 overflow-y-auto">
+    <div class="w-full max-w-4xl rounded-3xl border border-slate-200/90 bg-white shadow-xl p-6 sm:p-10 space-y-7">
+      <div class="flex flex-wrap items-start justify-between gap-4">
+        <div class="space-y-2.5 max-w-2xl">
+          <div class="inline-flex items-center gap-2">
+            <span class="px-2.5 py-1 rounded-lg bg-indigo-600 text-white font-mono text-xs font-semibold shadow-sm">adquant</span>
+            <span class="px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-semibold">Deterministic Bidding · Observational Replay · Auditable AI</span>
+          </div>
+          <h1 class="text-2xl sm:text-3xl font-bold text-slate-900 tracking-tight leading-tight">
+            Auditable Algorithmic Bidding &amp; Financial Analytics for Paid Search
+          </h1>
+          <p class="text-sm text-slate-600 leading-relaxed">
+            <strong class="text-slate-800">adquant</strong> is a deterministic research and bid-recommendation engine modeled on Amazon Sponsored Products. Upload any search term or ad campaign report, compare Empirical-Bayes bidding policies (<code class="font-mono text-xs px-1.5 py-0.5 rounded bg-slate-100 text-indigo-700">v1</code> vs <code class="font-mono text-xs px-1.5 py-0.5 rounded bg-slate-100 text-indigo-700">v2</code>) over frozen snapshots, export ready-to-upload Seller Central bulksheets, and audit every decision with <strong class="text-slate-800">Ask Clara</strong> backed by read-only FastMCP tools.
+          </p>
+        </div>
+        <template x-if="sessionConfigured">
+          <button @click="showOverview = false" class="text-xs text-slate-500 hover:text-slate-900 border border-slate-200 hover:bg-slate-50 rounded-lg px-3 py-1.5 font-medium transition">Back to Workspace</button>
+        </template>
+      </div>
+
+      <!-- 4 Core Capability Cards -->
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+        <div class="rounded-2xl border border-indigo-100 bg-indigo-50/40 p-4 space-y-1.5">
+          <div class="text-sm font-semibold text-indigo-950">1. Two-Choice Smart Report Ingestion</div>
+          <p class="text-slate-600 leading-relaxed">
+            Upload <code class="font-mono">.csv</code> or <code class="font-mono">.xlsx</code> reports and choose between <strong>Manual Column Mapping</strong> (zero LLM calls) or <strong>LLM-Based Semantic Mapping</strong> (agents &amp; tools infer column meaning from 3 sample rows for you to verify).
+          </p>
+        </div>
+        <div class="rounded-2xl border border-emerald-100 bg-emerald-50/40 p-4 space-y-1.5">
+          <div class="text-sm font-semibold text-emerald-950">2. Empirical-Bayes &amp; 4-Stage Guardrails</div>
+          <p class="text-slate-600 leading-relaxed">
+            Hierarchical Beta-Binomial shrinkage protects thin-data terms, followed by ordered guardrails: inventory stockout throttling (<code class="font-mono">&lt;3d</code> emergency bypass), budget circuit breaker, <code class="font-mono">±20%</code> delta cap, and <code class="font-mono">[10c, 500c]</code> bounds.
+          </p>
+        </div>
+        <div class="rounded-2xl border border-sky-100 bg-sky-50/40 p-4 space-y-1.5">
+          <div class="text-sm font-semibold text-sky-950">3. Observational Replay &amp; Bulksheet Export</div>
+          <p class="text-slate-600 leading-relaxed">
+            Compare <code class="font-mono">v1</code> vs <code class="font-mono">v2</code> deterministically with SHA-256 checksums, inspect stage-by-stage mathematical audit traces, and download Seller Central <code class="font-mono">.xlsx</code> / <code class="font-mono">.csv</code> bulksheets.
+          </p>
+        </div>
+        <div class="rounded-2xl border border-amber-100 bg-amber-50/40 p-4 space-y-1.5">
+          <div class="text-sm font-semibold text-amber-950">4. Ask Clara — Grounded MCP Investigator</div>
+          <p class="text-slate-600 leading-relaxed">
+            Bring your own API key (Gemini, OpenAI, Claude, Grok — stored only in browser <code class="font-mono">sessionStorage</code>) or run 100% offline. Every dollar amount and reason code is verified against read-only MCP tool traces.
+          </p>
+        </div>
+      </div>
+
+      <!-- Safety & Transparency Strip -->
+      <div class="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-600 flex flex-wrap items-center justify-between gap-2">
+        <span><strong class="text-slate-800">Recommendation-Only Guarantee:</strong> Zero external ad API mutations · <code class="font-mono text-amber-800">TACOS: unavailable</code> · <code class="font-mono text-amber-800">projection_status: unavailable</code></span>
+        <span class="font-mono text-[11px] text-slate-500">Zero-Docker Local Session Ready</span>
+      </div>
+
+      <!-- Primary CTAs -->
+      <div class="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 pt-1">
+        <button type="button"
+                @click="introDismissed = true; showOverview = false; enterDeterministicMode()"
+                class="px-4 py-2.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 transition">
+          Quick Start in Offline Deterministic Mode (No Key)
+        </button>
+        <button type="button"
+                @click="introDismissed = true; showOverview = false; showKeyModal = true"
+                class="px-6 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-sm font-semibold text-white shadow-sm transition">
+          Get Started — Configure AI Session (BYOK) &rarr;
+        </button>
+      </div>
+    </div>
+  </section>
+
+  <!-- VIEW 1: PROVIDER & BYOK ONBOARDING GATE -->
+  <section x-show="(introDismissed && !sessionConfigured) || showKeyModal"
+           class="fixed inset-0 z-50 bg-slate-900/35 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+    <div class="w-full max-w-2xl rounded-2xl border border-slate-200 bg-white shadow-xl p-6 sm:p-8 space-y-6">
+      <div class="flex items-start justify-between gap-4">
+        <div>
+          <div class="flex items-center gap-2.5">
+            <span class="px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 font-mono text-xs font-semibold border border-indigo-200">adquant</span>
+            <h1 class="text-xl font-semibold text-slate-900 tracking-tight">Ask Clara AI Assistant — Session Setup</h1>
+          </div>
+          <p class="text-xs text-slate-500 mt-2 leading-relaxed">
+            Bring your own LLM API key for semantic schema mapping &amp; natural-language MCP analytics traversal, or enter immediately in Offline Deterministic Mode.
+          </p>
+        </div>
+        <template x-if="sessionConfigured">
+          <button @click="showKeyModal = false" class="text-xs text-slate-500 hover:text-slate-900 border border-slate-200 hover:bg-slate-50 rounded-lg px-2.5 py-1 transition">Close</button>
+        </template>
+      </div>
+
+      <!-- Security Callout -->
+      <div class="rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-3 text-xs text-emerald-900 flex items-start gap-3">
+        <span class="font-mono font-bold text-emerald-700 mt-0.5">[BYOK]</span>
+        <div>
+          <p class="font-semibold text-emerald-950">Zero-Persistence Key Policy</p>
+          <p class="text-emerald-800 mt-0.5 leading-relaxed">
+            Your API key stays strictly in browser <code class="font-mono px-1 py-0.5 rounded bg-white border border-emerald-200 text-emerald-700">sessionStorage</code> for this tab only. It is transmitted solely via per-request <code class="font-mono">X-LLM-API-Key</code> headers and is never written to PostgreSQL, ClickHouse, or server logs.
+          </p>
+        </div>
+      </div>
+
+      <!-- Provider Picker -->
+      <div class="space-y-2">
+        <label class="text-xs font-semibold text-slate-600 uppercase tracking-wider">1. Select Provider</label>
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+          <template x-for="p in ['gemini', 'openai', 'anthropic', 'grok']" :key="p">
+            <button type="button"
+                    @click="selectProvider(p)"
+                    :class="draft.provider === p ? 'border-indigo-500 bg-indigo-50/80 text-indigo-950 ring-2 ring-indigo-500/20' : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50'"
+                    class="rounded-xl border px-3 py-2.5 text-left transition">
+              <div class="text-xs font-semibold" x-text="providerLabel(p)"></div>
+              <div class="text-[11px] font-mono text-slate-500 mt-0.5 truncate" x-text="(catalog[p] || [])[0] || ''"></div>
+            </button>
+          </template>
+        </div>
+      </div>
+
+      <!-- Model Dropdown & Password Key Input -->
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div class="space-y-1.5">
+          <label class="text-xs font-semibold text-slate-700">2. Select Model</label>
+          <select x-model="draft.model" class="w-full bg-white border border-slate-300 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 focus:outline-none rounded-xl px-3 py-2.5 text-sm font-mono text-slate-900">
+            <template x-for="m in (catalog[draft.provider] || [])" :key="m">
+              <option :value="m" x-text="m"></option>
+            </template>
+          </select>
+        </div>
+        <div class="space-y-1.5">
+          <label class="text-xs font-semibold text-slate-700">3. API Key (<span class="font-mono text-slate-500" x-text="draft.provider"></span>)</label>
+          <input type="password"
+                 x-model="draft.apiKey"
+                 autocomplete="off"
+                 placeholder="Paste provider API key..."
+                 class="w-full bg-white border border-slate-300 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 focus:outline-none rounded-xl px-3 py-2.5 text-sm font-mono text-slate-900 placeholder-slate-400" />
+        </div>
+      </div>
+
+      <template x-if="verifyError">
+        <div class="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-700 font-medium" x-text="verifyError"></div>
+      </template>
+
+      <div class="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 pt-3 border-t border-slate-100">
+        <button type="button"
+                @click="enterDeterministicMode()"
+                :disabled="verifying"
+                class="px-4 py-2.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-medium text-slate-700 transition">
+          Continue in Offline Deterministic Mode (No Key)
+        </button>
+        <button type="button"
+                @click="verifyAndEnter()"
+                :disabled="verifying || !draft.apiKey.trim()"
+                class="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-sm font-semibold text-white shadow-sm transition">
+          <span x-text="verifying ? 'Verifying 1-token probe...' : 'Verify &amp; Enter Workspace'"></span>
+        </button>
+      </div>
+    </div>
+  </section>
+
+  <!-- VIEW 2: CONVERSATIONAL CHAT & AUDIT WORKSPACE -->
+  <div class="flex flex-col h-screen">
+    <!-- Top Context Header -->
+    <header class="border-b border-slate-200/90 bg-white/95 backdrop-blur px-4 sm:px-6 py-3 shrink-0 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+      <div class="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-2.5">
+          <span class="px-2.5 py-1 rounded-lg bg-indigo-600 text-white font-mono text-xs font-semibold tracking-tight shadow-sm">adquant</span>
+          <span class="text-sm font-semibold text-slate-900">Ask Clara</span>
+          <button @click="showOverview = true"
+                  class="px-2.5 py-1 rounded-full bg-slate-50 border border-slate-200 hover:border-indigo-300 text-xs font-medium text-slate-600 hover:text-indigo-700 transition">
+            Overview
+          </button>
+          <button @click="openKeyModal()"
+                  class="px-3 py-1 rounded-full bg-slate-50 border border-slate-200 hover:border-indigo-300 hover:bg-indigo-50/40 text-xs font-mono text-slate-700 flex items-center gap-1.5 transition">
+            <span class="w-2 h-2 rounded-full" :class="session.provider === 'deterministic' ? 'bg-emerald-500' : 'bg-indigo-500'"></span>
+            <span x-text="session.provider + ' / ' + session.model"></span>
+            <span class="text-indigo-600 font-sans font-medium ml-1">Change Model / Key</span>
+          </button>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+          <span class="px-2.5 py-1 rounded-lg border font-mono"
+                :class="storageBackend === 'local_session' ? 'bg-sky-50 text-sky-700 border-sky-200' : 'bg-emerald-50 text-emerald-700 border-emerald-200'"
+                x-text="storageBackend === 'local_session' ? 'Storage: Local Session' : 'Storage: Postgres + ClickHouse'"></span>
+          <template x-if="snapshotId">
+            <span class="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 font-mono" x-text="'snapshot: ' + snapshotId.slice(0, 8)"></span>
+          </template>
+          <span class="px-2.5 py-1 rounded-lg bg-amber-50 text-amber-800 border border-amber-200 font-mono">TACOS: Unavailable</span>
+          <button @click="loadBundledExamples()" :disabled="busy"
+                  class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 font-medium text-white shadow-sm transition">
+            Load Sample Amazon Report (examples/)
+          </button>
+          <button @click="loadSyntheticDemo()" :disabled="busy"
+                  class="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-50 disabled:opacity-40 text-slate-700 border border-slate-200 font-medium transition">
+            Load Demo
+          </button>
+        </div>
+      </div>
+
+      <!-- Compact Workspace Drawer Tabs -->
+      <div class="max-w-7xl mx-auto mt-2.5 pt-2.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button @click="workspaceView = 'chat'" :class="workspaceView==='chat' ? 'bg-indigo-600 text-white shadow-sm' : 'bg-slate-50 text-slate-600 border border-slate-200 hover:bg-slate-100'" class="px-3 py-1.5 rounded-lg font-medium transition">Ask Clara AI Assistant</button>
+          <button @click="workspaceView = 'compare'" :class="workspaceView==='compare' ? 'bg-indigo-600 text-white shadow-sm' : 'bg-slate-50 text-slate-600 border border-slate-200 hover:bg-slate-100'" class="px-3 py-1.5 rounded-lg font-medium transition">Policy Replay &amp; Diff (v1 vs v2)</button>
+          <button @click="workspaceView = 'bids'" :class="workspaceView==='bids' ? 'bg-indigo-600 text-white shadow-sm' : 'bg-slate-50 text-slate-600 border border-slate-200 hover:bg-slate-100'" class="px-3 py-1.5 rounded-lg font-medium transition">Bid Recommendations &amp; Audit Inspector</button>
+          <button @click="workspaceView = 'profit'" :class="workspaceView==='profit' ? 'bg-indigo-600 text-white shadow-sm' : 'bg-slate-50 text-slate-600 border border-slate-200 hover:bg-slate-100'" class="px-3 py-1.5 rounded-lg font-medium transition">Campaign Profitability &amp; Anomalies</button>
+        </div>
+        <div class="flex items-center gap-2 font-mono">
+          <select x-model="snapshotId" @change="refreshSnapshotStats()" class="bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1 text-slate-700 max-w-[200px] focus:outline-none focus:border-indigo-400">
+            <option value="">-- Snapshot --</option>
+            <template x-for="s in snapshotsList" :key="s.snapshot_id">
+              <option :value="s.snapshot_id" x-text="(s.manifest_json?.snapshot_name || s.profile) + ' (' + s.entity_count + ')'"></option>
+            </template>
+          </select>
+          <select x-model="activeRunId" @change="loadDecisions(activeRunId)" class="bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1 text-slate-700 max-w-[180px] focus:outline-none focus:border-indigo-400">
+            <option value="">-- Run --</option>
+            <template x-for="r in runsList" :key="r.run_id">
+              <option :value="r.run_id" x-text="(r.policy_version || 'cmp') + ' ' + r.run_id.slice(0,8)"></option>
+            </template>
+          </select>
+        </div>
+      </div>
+    </header>
+
+    <!-- Status Alert -->
+    <template x-if="statusBanner">
+      <div class="max-w-5xl mx-auto w-full px-4 pt-3 shrink-0">
+        <div class="rounded-xl border px-4 py-2.5 text-xs flex items-center justify-between shadow-sm"
+             :class="statusError ? 'bg-rose-50 border-rose-200 text-rose-800' : 'bg-white border-slate-200 text-slate-700'">
+          <span class="font-medium" x-text="statusBanner"></span>
+          <button @click="statusBanner=''" class="text-slate-400 hover:text-slate-700 ml-4 font-medium">Dismiss</button>
+        </div>
+      </div>
+    </template>
+
+    <!-- CHAT STREAM VIEW -->
+    <main x-show="workspaceView === 'chat'" class="flex-1 overflow-y-auto px-4 sm:px-6 py-6">
+      <div class="max-w-4xl mx-auto space-y-5 pb-6">
+
+        <!-- Empty Welcome Hero -->
+        <template x-if="chatMessages.length === 0">
+          <div class="rounded-2xl border border-slate-200/90 bg-white p-6 sm:p-7 space-y-5 shadow-sm">
+            <div>
+              <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-100">Bayesian Bidding &amp; Financial Audit Engine</span>
+              <h2 class="text-xl font-semibold text-slate-900 mt-2 tracking-tight">Conversational Bayesian Bidding &amp; MCP Audit Workspace</h2>
+              <p class="text-sm text-slate-600 leading-relaxed mt-1.5">
+                Upload any advertising or Amazon Search Term Report (<code class="font-mono px-1.5 py-0.5 rounded bg-slate-100 text-indigo-700 text-xs">.csv</code> or <code class="font-mono px-1.5 py-0.5 rounded bg-slate-100 text-indigo-700 text-xs">.xlsx</code>) below. Choose between <strong class="text-slate-800">Manual Column Mapping</strong> or <strong class="text-slate-800">LLM-Based Semantic Mapping</strong>, review &amp; confirm, then run deterministic <code class="font-mono text-xs px-1 py-0.5 rounded bg-slate-100">v1</code> vs <code class="font-mono text-xs px-1 py-0.5 rounded bg-slate-100">v2</code> replay and audit every bid via read-only FastMCP tools.
+              </p>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3.5 text-xs">
+              <div class="rounded-xl border border-emerald-100 bg-emerald-50/50 p-4">
+                <div class="font-semibold text-emerald-800">1. Upload &amp; Choose Mapping</div>
+                <div class="text-slate-600 mt-1 leading-relaxed">Pick Manual mapping or let our AI agent &amp; tools infer semantic column meaning from 3 sample rows.</div>
+              </div>
+              <div class="rounded-xl border border-indigo-100 bg-indigo-50/50 p-4">
+                <div class="font-semibold text-indigo-800">2. Replay &amp; Guardrails</div>
+                <div class="text-slate-600 mt-1 leading-relaxed">Empirical-Bayes CVR + inventory/budget bypasses with factual waste impact and bulksheet export.</div>
+              </div>
+              <div class="rounded-xl border border-amber-100 bg-amber-50/50 p-4">
+                <div class="font-semibold text-amber-800">3. Grounded MCP Chat</div>
+                <div class="text-slate-600 mt-1 leading-relaxed">Every dollar figure and reason code is verified against read-only tool traces before rendering.</div>
+              </div>
+            </div>
+          </div>
+        </template>
+
+        <!-- Chat Message Stream -->
+        <template x-for="msg in chatMessages" :key="msg.id">
+          <div class="space-y-2.5" :class="msg.role === 'user' ? 'flex flex-col items-end' : ''">
+
+            <!-- User Bubble -->
+            <template x-if="msg.role === 'user'">
+              <div class="max-w-2xl rounded-2xl rounded-tr-sm bg-indigo-600 px-4 py-3 text-sm text-white shadow-sm space-y-1.5">
+                <div x-text="msg.text" class="whitespace-pre-wrap leading-relaxed"></div>
+                <template x-if="msg.attachments && msg.attachments.length">
+                  <div class="flex flex-wrap gap-1.5 pt-1">
+                    <template x-for="att in msg.attachments" :key="att">
+                      <span class="px-2 py-0.5 rounded-md bg-white/15 border border-white/25 font-mono text-[11px] text-indigo-50" x-text="att"></span>
+                    </template>
+                  </div>
+                </template>
+              </div>
+            </template>
+
+            <!-- Assistant / Workflow Bubble -->
+            <template x-if="msg.role === 'assistant'">
+              <div class="w-full rounded-2xl border border-slate-200/90 bg-white p-5 space-y-4 shadow-sm">
+                <div class="flex flex-wrap items-center justify-between gap-2 text-xs border-b border-slate-100 pb-2.5">
+                  <div class="flex items-center gap-2">
+                    <span class="w-6 h-6 rounded-full bg-indigo-100 text-indigo-700 font-semibold flex items-center justify-center text-[11px]">C</span>
+                    <span class="font-semibold text-slate-900">Clara</span>
+                    <span class="px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 font-mono text-[11px] text-slate-600" x-text="msg.metaLabel || 'mcp-grounded'"></span>
+                  </div>
+                  <template x-if="msg.groundingGateTriggered">
+                    <span class="px-2.5 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-800 font-mono text-[11px]">Grounding Gate Verified &amp; Enforced</span>
+                  </template>
+                </div>
+
+                <!-- Formatted Markdown Answer Text -->
+                <template x-if="msg.text">
+                  <div class="adq-prose text-sm text-slate-700 leading-relaxed" x-html="formatMessageHtml(msg.text)"></div>
+                </template>
+
+                <!-- TWO-CHOICE MAPPING STRATEGY CARD (shown immediately on file upload) -->
+                <template x-if="msg.mappingChoiceCard">
+                  <div class="rounded-xl border border-indigo-200 bg-gradient-to-br from-indigo-50/50 via-white to-sky-50/50 p-4 space-y-4">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span class="text-xs font-semibold uppercase tracking-wider text-indigo-700">Step 1 · Choose Column Mapping Strategy</span>
+                        <div class="text-sm font-semibold text-slate-900 mt-0.5" x-text="msg.mappingChoiceCard.reportName"></div>
+                      </div>
+                      <template x-if="msg.mappingChoiceCard.economicsName">
+                        <span class="px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 font-mono text-[11px] text-emerald-700" x-text="'+ ' + msg.mappingChoiceCard.economicsName"></span>
+                      </template>
+                    </div>
+
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <!-- Choice 1: Manual Mapping -->
+                      <button type="button"
+                              @click="chooseMappingMode(msg, 'manual')"
+                              :disabled="busy || msg.mappingChoiceCard.selectedMode !== null"
+                              :class="msg.mappingChoiceCard.selectedMode === 'manual' ? 'border-indigo-500 bg-indigo-50/70 ring-2 ring-indigo-500/20' : 'border-slate-200 bg-white hover:border-indigo-300 hover:bg-indigo-50/30'"
+                              class="rounded-xl border p-4 text-left transition disabled:opacity-60 space-y-1.5">
+                        <div class="flex items-center justify-between">
+                          <span class="text-sm font-semibold text-slate-900">Manual Column Mapping</span>
+                          <span class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 font-mono text-[10px]">Zero LLM</span>
+                        </div>
+                        <p class="text-xs text-slate-600 leading-relaxed">
+                          Inspect headers &amp; 3 sample rows immediately and select each canonical field yourself from dropdown menus before confirming.
+                        </p>
+                      </button>
+
+                      <!-- Choice 2: LLM-Based Semantic Mapping -->
+                      <button type="button"
+                              @click="chooseMappingMode(msg, 'llm')"
+                              :disabled="busy || msg.mappingChoiceCard.selectedMode !== null"
+                              :class="msg.mappingChoiceCard.selectedMode === 'llm' ? 'border-emerald-500 bg-emerald-50/70 ring-2 ring-emerald-500/20' : 'border-slate-200 bg-white hover:border-emerald-300 hover:bg-emerald-50/30'"
+                              class="rounded-xl border p-4 text-left transition disabled:opacity-60 space-y-1.5">
+                        <div class="flex items-center justify-between">
+                          <span class="text-sm font-semibold text-slate-900">LLM-Based Semantic Mapping</span>
+                          <span class="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-mono text-[10px]" x-text="session.provider === 'deterministic' ? 'Semantic Heuristic' : (session.provider + ' AI')"></span>
+                        </div>
+                        <p class="text-xs text-slate-600 leading-relaxed">
+                          AI agent &amp; schema tools analyze headers + 3 sample rows to infer semantic meaning, confidence scores, and rationale for you to review &amp; confirm.
+                        </p>
+                      </button>
+                    </div>
+
+                    <template x-if="msg.mappingChoiceCard.selectedMode">
+                      <div class="text-xs font-mono text-indigo-700 flex items-center gap-2">
+                        <span class="w-2 h-2 rounded-full bg-indigo-500"></span>
+                        <span x-text="msg.mappingChoiceCard.selectedMode === 'manual' ? 'Selected: Manual Column Mapping' : 'Selected: LLM-Based Semantic Mapping (Agent + Tools)'"></span>
+                      </div>
+                    </template>
+                  </div>
+                </template>
+
+                <!-- MCP Tool Traversal Step Pills -->
+                <template x-if="msg.toolTraces && msg.toolTraces.length">
+                  <div class="space-y-2 pt-1">
+                    <div class="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
+                      <span class="text-slate-500 font-sans font-medium">MCP Tool Provenance:</span>
+                      <template x-for="(tr, idx) in msg.toolTraces" :key="tr.step_index">
+                        <button @click="toggleChatTrace(msg.id, idx)"
+                                :class="tr.status === 'ok' ? 'bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100' : 'bg-rose-50 border-rose-200 text-rose-700 hover:bg-rose-100'"
+                                class="px-2 py-0.5 rounded-md border transition"
+                                x-text="(idx + 1) + '. ' + tr.tool_name + ' (' + tr.duration_ms + 'ms)'"></button>
+                      </template>
+                    </div>
+                    <template x-if="expandedChatTrace[msg.id] !== undefined && expandedChatTrace[msg.id] !== null && msg.toolTraces[expandedChatTrace[msg.id]]">
+                      <pre class="bg-slate-50 border border-slate-200 rounded-xl p-3.5 text-[11px] font-mono text-slate-700 overflow-x-auto max-h-64"
+                           x-text="JSON.stringify(msg.toolTraces[expandedChatTrace[msg.id]], null, 2)"></pre>
+                    </template>
+                  </div>
+                </template>
+
+                <!-- Cited Currency & Reasons -->
+                <template x-if="(msg.citedDollars && msg.citedDollars.length) || (msg.citedReasons && msg.citedReasons.length)">
+                  <div class="flex flex-wrap gap-1.5 text-[11px] font-mono pt-1">
+                    <template x-for="d in (msg.citedDollars || [])" :key="d">
+                      <span class="px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-700 font-medium" x-text="d"></span>
+                    </template>
+                    <template x-for="r in (msg.citedReasons || [])" :key="r">
+                      <span class="px-2 py-0.5 rounded-md bg-indigo-50 border border-indigo-200 text-indigo-700 font-medium" x-text="r"></span>
+                    </template>
+                  </div>
+                </template>
+
+                <!-- INLINE COLUMN MAPPING & ECONOMICS CONFIRMATION CARD -->
+                <template x-if="msg.inspectionCard">
+                  <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-4">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <div class="flex items-center gap-2">
+                        <span class="px-2 py-0.5 rounded-md bg-indigo-100 text-indigo-700 font-mono text-[11px] font-semibold uppercase" x-text="msg.inspectionCard.detected_format"></span>
+                        <span class="text-sm font-semibold text-slate-900"
+                              x-text="msg.inspectionCard.needs_column_mapping_confirmation ? 'Confirm Column Mapping &amp; Unit Economics' : msg.inspectionCard.report_filename"></span>
+                      </div>
+                      <div class="flex flex-wrap items-center gap-1.5 text-xs font-mono">
+                        <template x-if="msg.inspectionCard.proposed_column_mapping">
+                          <span class="px-2 py-0.5 rounded-md bg-sky-50 border border-sky-200 text-sky-700"
+                                x-text="'Mode: ' + msg.inspectionCard.proposed_column_mapping.mapper_mode + ' · ' + (msg.inspectionCard.proposed_column_mapping.detected_language || 'en').toUpperCase() + (msg.inspectionCard.proposed_column_mapping.currency_symbol ? ' · ' + msg.inspectionCard.proposed_column_mapping.currency_symbol : '')"></span>
+                        </template>
+                        <span class="px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-amber-800" x-text="msg.inspectionCard.needs_economics_confirmation ? 'Awaiting Confirmation' : 'Aligned Economics Ready'"></span>
+                      </div>
+                    </div>
+
+                    <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+                      <div class="rounded-lg border border-slate-200 bg-white p-3">
+                        <div class="text-slate-500">Date Window</div>
+                        <div class="font-mono font-medium text-slate-900 mt-0.5" x-text="msg.inspectionCard.start_date + ' → ' + msg.inspectionCard.end_date"></div>
+                      </div>
+                      <div class="rounded-lg border border-slate-200 bg-white p-3">
+                        <div class="text-slate-500">Rows / Entities</div>
+                        <div class="font-mono font-medium text-slate-900 mt-0.5" x-text="msg.inspectionCard.row_count + ' / ' + msg.inspectionCard.distinct_entities"></div>
+                      </div>
+                      <div class="rounded-lg border border-slate-200 bg-white p-3">
+                        <div class="text-slate-500">Thin-Data Ratio</div>
+                        <div class="font-mono font-semibold text-amber-700 mt-0.5" x-text="(msg.inspectionCard.thin_data_ratio * 100).toFixed(1) + '%'"></div>
+                      </div>
+                      <div class="rounded-lg border border-slate-200 bg-white p-3">
+                        <div class="text-slate-500">Observed AOV / CPC p50</div>
+                        <div class="font-mono font-semibold text-emerald-700 mt-0.5" x-text="fmtCents(msg.inspectionCard.observed_aov_p50_cents) + ' / ' + fmtCents(msg.inspectionCard.observed_cpc_p50_cents)"></div>
+                      </div>
+                    </div>
+
+                    <!-- Human-in-the-Loop Column Mapping Selector Grid -->
+                    <template x-if="msg.inspectionCard.needs_column_mapping_confirmation && msg.inspectionCard.proposed_column_mapping">
+                      <div class="rounded-xl border border-indigo-200/80 bg-white p-4 space-y-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+                        <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div>
+                            <span class="font-semibold text-slate-900">Canonical Column Mapping</span>
+                            <span class="text-slate-500 ml-1.5">(Headers + 3 Sample Rows Checked · Fields with <span class="text-amber-700 font-semibold">*</span> are required)</span>
+                          </div>
+                          <div class="flex items-center gap-2">
+                            <button type="button"
+                                    @click="msg.showSamplePreview = !msg.showSamplePreview"
+                                    class="px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 font-medium text-[11px] transition">
+                              <span x-text="msg.showSamplePreview ? 'Hide Sample Rows' : 'Preview 3 Sample Rows'"></span>
+                            </button>
+                            <template x-if="msg.inspectionCard.proposed_column_mapping.mapper_mode === 'manual' && !msg.confirmed">
+                              <button type="button"
+                                      @click="inspectAttachedFiles('llm')"
+                                      :disabled="busy"
+                                      class="px-2.5 py-1 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-medium text-[11px] transition">
+                                Auto-Map with AI Agent
+                              </button>
+                            </template>
+                          </div>
+                        </div>
+
+                        <!-- Collapsible 3-Row Sample Data Preview -->
+                        <template x-if="msg.showSamplePreview && (msg.inspectionCard.proposed_column_mapping.sample_rows || []).length">
+                          <div class="overflow-x-auto border border-slate-200 rounded-lg bg-slate-50">
+                            <table class="w-full text-[11px] font-mono">
+                              <thead class="bg-slate-100 text-slate-600">
+                                <tr>
+                                  <template x-for="hdr in msg.inspectionCard.proposed_column_mapping.headers" :key="'h-'+hdr">
+                                    <th class="px-2.5 py-1.5 text-left whitespace-nowrap border-b border-slate-200" x-text="hdr"></th>
+                                  </template>
+                                </tr>
+                              </thead>
+                              <tbody class="divide-y divide-slate-200/80 bg-white">
+                                <template x-for="(srow, sidx) in msg.inspectionCard.proposed_column_mapping.sample_rows" :key="'sr-'+sidx">
+                                  <tr>
+                                    <template x-for="hdr in msg.inspectionCard.proposed_column_mapping.headers" :key="'c-'+sidx+'-'+hdr">
+                                      <td class="px-2.5 py-1.5 text-slate-700 whitespace-nowrap max-w-[180px] truncate" x-text="srow[hdr] ?? ''"></td>
+                                    </template>
+                                  </tr>
+                                </template>
+                              </tbody>
+                            </table>
+                          </div>
+                        </template>
+
+                        <template x-if="(msg.inspectionCard.proposed_column_mapping.validation_warnings || []).length">
+                          <div class="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900 space-y-1">
+                            <template x-for="w in msg.inspectionCard.proposed_column_mapping.validation_warnings" :key="w">
+                              <div x-text="w"></div>
+                            </template>
+                          </div>
+                        </template>
+
+                        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
+                          <template x-for="[cField, prop] in Object.entries(msg.inspectionCard.proposed_column_mapping.mappings || {})" :key="cField">
+                            <div class="rounded-lg border p-2.5 transition"
+                                 :class="!msg.editableMapping[cField] && ['campaign_name','search_term','impressions','clicks','spend','sales','orders','start_date'].includes(cField) ? 'border-amber-300 bg-amber-50/70' : 'border-slate-200 bg-slate-50/60'">
+                              <div class="flex items-center justify-between gap-1 mb-1.5">
+                                <span class="font-mono text-[11px] font-semibold text-slate-800">
+                                  <span x-text="cField"></span><span x-show="['campaign_name','search_term','impressions','clicks','spend','sales','orders','start_date'].includes(cField)" class="text-amber-600 ml-0.5">*</span>
+                                </span>
+                                <span class="px-1.5 py-0.5 rounded font-mono text-[10px] font-medium"
+                                      :class="prop.confidence >= 0.8 ? 'bg-emerald-100 text-emerald-800' : (prop.confidence > 0 ? 'bg-amber-100 text-amber-800' : 'bg-slate-200/80 text-slate-600')"
+                                      x-text="Math.round((prop.confidence || 0) * 100) + '%'"></span>
+                              </div>
+                              <select x-model="msg.editableMapping[cField]"
+                                      class="w-full bg-white border border-slate-300 focus:border-indigo-500 focus:outline-none rounded-md px-2 py-1.5 text-xs font-mono text-slate-900">
+                                <option value="">-- unmapped --</option>
+                                <template x-for="hdr in msg.inspectionCard.proposed_column_mapping.headers" :key="hdr">
+                                  <option :value="hdr" x-text="hdr"></option>
+                                </template>
+                              </select>
+                              <template x-if="prop.rationale">
+                                <div class="text-[10px] text-slate-500 mt-1 leading-snug line-clamp-2" x-text="prop.rationale"></div>
+                              </template>
+                            </div>
+                          </template>
+                        </div>
+                      </div>
+                    </template>
+
+                    <p class="text-xs text-slate-600" x-text="msg.inspectionCard.proposed_defaults_note"></p>
+
+                    <div x-show="msg.inspectionCard.needs_economics_confirmation" class="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                      <label class="block">
+                        <span class="text-slate-600 font-medium">Price ($)</span>
+                        <input type="number" step="0.01" x-model="confirmDefaults.price" class="mt-1 w-full bg-white border border-slate-300 focus:border-indigo-500 focus:outline-none rounded-lg px-2.5 py-1.5 font-mono text-slate-900" />
+                      </label>
+                      <label class="block">
+                        <span class="text-slate-600 font-medium">Margin (%)</span>
+                        <input type="number" step="0.5" x-model="confirmDefaults.marginPct" class="mt-1 w-full bg-white border border-slate-300 focus:border-indigo-500 focus:outline-none rounded-lg px-2.5 py-1.5 font-mono text-slate-900" />
+                      </label>
+                      <label class="block">
+                        <span class="text-slate-600 font-medium">Inventory (units)</span>
+                        <input type="number" step="1" x-model="confirmDefaults.inventoryUnits" class="mt-1 w-full bg-white border border-slate-300 focus:border-indigo-500 focus:outline-none rounded-lg px-2.5 py-1.5 font-mono text-slate-900" />
+                      </label>
+                      <label class="block">
+                        <span class="text-slate-600 font-medium">Daily Budget ($)</span>
+                        <input type="number" step="1" x-model="confirmDefaults.dailyBudget" class="mt-1 w-full bg-white border border-slate-300 focus:border-indigo-500 focus:outline-none rounded-lg px-2.5 py-1.5 font-mono text-slate-900" />
+                      </label>
+                    </div>
+
+                    <template x-if="msg.confirmError">
+                      <div class="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 font-medium" x-text="msg.confirmError"></div>
+                    </template>
+
+                    <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <span class="text-[11px] font-mono text-slate-500" x-text="msg.inspectionCard.distinct_campaigns + ' campaign(s) • ' + msg.inspectionCard.distinct_skus + ' SKU(s)'"></span>
+                      <button @click="confirmAndRunEngine(msg)" :disabled="busy || msg.confirmed"
+                              class="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-xs font-semibold text-white shadow-sm transition">
+                        <span x-text="msg.confirmed ? 'Executed &amp; Sealed' : (busy ? 'Sealing &amp; Running Engine...' : (msg.inspectionCard.needs_column_mapping_confirmation ? 'Approve Mapping &amp; Run Engine' : 'Confirm &amp; Run Engine'))"></span>
+                      </button>
+                    </div>
+                  </div>
+                </template>
+
+                <!-- INLINE REPLAY & GUARDRAIL RESULT CARD -->
+                <template x-if="msg.replayCard">
+                  <div class="rounded-xl border border-indigo-200 bg-indigo-50/30 p-4 space-y-4">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <div class="flex flex-wrap items-center gap-2">
+                        <span class="text-sm font-semibold text-slate-900">Observational Policy Replay (v1 vs v2)</span>
+                        <span class="px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 font-mono text-[11px] text-amber-800"
+                              x-text="'projection_status: ' + msg.replayCard.projection_status"></span>
+                      </div>
+                      <div class="flex flex-wrap gap-2 text-xs">
+                        <a :href="'/v1/runs/' + msg.replayCard.candidate_run_id + '/export-bulksheet?format=xlsx'"
+                           class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-medium shadow-sm transition">Download Bulksheet (.xlsx)</a>
+                        <a :href="'/v1/runs/' + msg.replayCard.candidate_run_id + '/export-bulksheet?format=csv'"
+                           class="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 font-medium transition">(.csv)</a>
+                      </div>
+                    </div>
+
+                    <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+                      <div class="rounded-lg border border-slate-200 bg-white p-3">
+                        <div class="text-slate-500">Bid Changes / Total</div>
+                        <div class="font-mono font-bold text-slate-900 text-sm mt-0.5" x-text="msg.replayCard.changed_decision_count + ' / ' + msg.replayCard.decision_count"></div>
+                      </div>
+                      <div class="rounded-lg border border-slate-200 bg-white p-3">
+                        <div class="text-slate-500">0-Order Waste Spend</div>
+                        <div class="font-mono font-bold text-amber-700 text-sm mt-0.5" x-text="fmtCents(msg.replayCard.observational_guardrail_impact?.zero_conv_high_click_observed_spend_cents || 0)"></div>
+                      </div>
+                      <div class="rounded-lg border border-slate-200 bg-white p-3">
+                        <div class="text-slate-500">Emergency Protected Hrs</div>
+                        <div class="font-mono font-bold text-rose-700 text-sm mt-0.5" x-text="msg.replayCard.observational_guardrail_impact?.emergency_inventory_entity_hours || 0"></div>
+                      </div>
+                      <div class="rounded-lg border border-slate-200 bg-white p-3">
+                        <div class="text-slate-500">Mean Bid Shift</div>
+                        <div class="font-mono font-bold text-indigo-700 text-sm mt-0.5" x-text="(msg.replayCard.observational_guardrail_impact?.mean_bid_change_pct || '0') + '%'"></div>
+                      </div>
+                    </div>
+
+                    <p class="text-[11px] text-amber-800 bg-amber-50 border border-amber-200/80 rounded-lg px-3 py-1.5 font-mono" x-text="msg.replayCard.projection_reason"></p>
+
+                    <!-- Compact Top Divergences (click row -> Audit Drawer) -->
+                    <div class="overflow-x-auto border border-slate-200 rounded-lg bg-white">
+                      <table class="w-full text-xs">
+                        <thead class="bg-slate-50 text-slate-500 border-b border-slate-200">
+                          <tr>
+                            <th class="px-3 py-2 text-left font-semibold">Search Term</th>
+                            <th class="px-3 py-2 text-right font-semibold">v1</th>
+                            <th class="px-3 py-2 text-right font-semibold">v2</th>
+                            <th class="px-3 py-2 text-right font-semibold">Delta</th>
+                            <th class="px-3 py-2 text-left font-semibold">Primary Reason</th>
+                          </tr>
+                        </thead>
+                        <tbody class="divide-y divide-slate-100">
+                          <template x-for="d in (msg.replayCard.top_divergences || []).slice(0, 6)" :key="d.campaign_id + d.search_term + d.decision_hour">
+                            <tr @click="inspectDecisionFromDiff(d, msg.replayCard.candidate_run_id)" class="hover:bg-indigo-50/50 cursor-pointer transition">
+                              <td class="px-3 py-2 font-mono font-medium text-slate-900" x-text="d.search_term"></td>
+                              <td class="px-3 py-2 text-right font-mono text-slate-600" x-text="d.baseline_final_bid_cents + 'c'"></td>
+                              <td class="px-3 py-2 text-right font-mono font-semibold text-indigo-700" x-text="d.candidate_final_bid_cents + 'c'"></td>
+                              <td class="px-3 py-2 text-right font-mono font-semibold" :class="d.bid_delta_cents < 0 ? 'text-amber-700' : 'text-emerald-700'" x-text="d.bid_delta_cents + 'c'"></td>
+                              <td class="px-3 py-2 font-mono text-slate-600" x-text="d.candidate_reason_code"></td>
+                            </tr>
+                          </template>
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </template>
+              </div>
+            </template>
+
+          </div>
+        </template>
+      </div>
+    </main>
+
+    <!-- SECONDARY WORKSPACE PANELS (Replay Diff, Audit Inspector, Profitability) -->
+    <main x-show="workspaceView !== 'chat'" class="flex-1 overflow-y-auto px-4 sm:px-6 py-6">
+      <div class="max-w-7xl mx-auto space-y-6">
+
+        <!-- Policy Replay & Diff Panel -->
+        <section x-show="workspaceView === 'compare'" class="space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 class="text-lg font-semibold text-slate-900">Policy Replay &amp; Diff (v1 vs v2)</h2>
+              <p class="text-xs text-slate-500">Observational replay over frozen snapshots. Counterfactual projection remains unavailable.</p>
+            </div>
+            <button @click="runComparison()" :disabled="busy || !snapshotId" class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-sm font-medium text-white shadow-sm transition">Run v1 vs v2 Replay</button>
+          </div>
+          <template x-if="diffReport">
+            <div class="rounded-2xl border border-slate-200 bg-white p-5 space-y-5 shadow-sm">
+              <div class="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+                <div class="rounded-xl bg-slate-50 border border-slate-200 p-3.5"><div class="text-slate-500">Decisions Changed</div><div class="text-lg font-mono font-bold text-slate-900 mt-0.5" x-text="diffReport.changed_decision_count + ' / ' + diffReport.decision_count"></div></div>
+                <div class="rounded-xl bg-amber-50/60 border border-amber-200 p-3.5"><div class="text-amber-800">0-Order Spend Cut</div><div class="text-lg font-mono font-bold text-amber-700 mt-0.5" x-text="fmtCents(diffReport.observational_guardrail_impact?.zero_conv_high_click_observed_spend_cents || 0)"></div></div>
+                <div class="rounded-xl bg-rose-50/60 border border-rose-200 p-3.5"><div class="text-rose-800">Emergency Protected Hrs</div><div class="text-lg font-mono font-bold text-rose-700 mt-0.5" x-text="diffReport.observational_guardrail_impact?.emergency_inventory_entity_hours || 0"></div></div>
+                <div class="rounded-xl bg-slate-50 border border-slate-200 p-3.5"><div class="text-slate-500">Projection Status</div><div class="text-lg font-mono font-bold text-amber-700 mt-0.5" x-text="diffReport.projection_status"></div></div>
+              </div>
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-5 text-xs">
+                <div class="rounded-xl border border-slate-100 bg-slate-50/60 p-4">
+                  <h3 class="font-semibold text-slate-700 mb-3">Baseline (v1) Guardrails</h3>
+                  <template x-for="[reason, cnt] in Object.entries(diffReport.baseline_reason_histogram || {})" :key="'b-'+reason">
+                    <div class="mb-2">
+                      <div class="flex justify-between font-mono text-[11px] text-slate-700"><span x-text="reason"></span><span class="font-semibold" x-text="cnt"></span></div>
+                      <div class="h-2 rounded-full bg-slate-200 mt-1"><div class="h-2 rounded-full bg-slate-500" :style="'width:' + Math.min(100, (cnt / Math.max(diffReport.decision_count,1)) * 100) + '%'"></div></div>
+                    </div>
+                  </template>
+                </div>
+                <div class="rounded-xl border border-indigo-100 bg-indigo-50/30 p-4">
+                  <h3 class="font-semibold text-indigo-800 mb-3">Candidate (v2) Guardrails</h3>
+                  <template x-for="[reason, cnt] in Object.entries(diffReport.candidate_reason_histogram || {})" :key="'c-'+reason">
+                    <div class="mb-2">
+                      <div class="flex justify-between font-mono text-[11px] text-slate-700"><span x-text="reason"></span><span class="font-semibold text-indigo-700" x-text="cnt"></span></div>
+                      <div class="h-2 rounded-full bg-indigo-100 mt-1"><div class="h-2 rounded-full bg-indigo-600" :style="'width:' + Math.min(100, (cnt / Math.max(diffReport.decision_count,1)) * 100) + '%'"></div></div>
+                    </div>
+                  </template>
+                </div>
+              </div>
+            </div>
+          </template>
+        </section>
+
+        <!-- Bid Recommendations & Audit Inspector -->
+        <section x-show="workspaceView === 'bids'" class="space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 class="text-lg font-semibold text-slate-900">Bid Recommendations &amp; Audit Inspector</h2>
+              <p class="text-xs text-slate-500">Click any row for exact Beta-Binomial posterior and guardrail stage reconstruction.</p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2 text-xs">
+              <button @click="executeSingleHourRun()" :disabled="busy || !snapshotId" class="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 font-medium transition">Run 1-Hour v2</button>
+              <a x-show="activeRunId" :href="'/v1/runs/' + activeRunId + '/export-bulksheet?format=csv'" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 font-medium text-white shadow-sm transition">Export Bulksheet (.csv)</a>
+              <a x-show="activeRunId" :href="'/v1/runs/' + activeRunId + '/export-bulksheet?format=xlsx'" class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 font-medium text-white shadow-sm transition">Export Bulksheet (.xlsx)</a>
+            </div>
+          </div>
+
+          <div class="flex flex-wrap gap-2 text-xs">
+            <select x-model="reasonFilter" @change="loadDecisions(activeRunId)" class="bg-white border border-slate-300 rounded-lg px-3 py-1.5 text-slate-700 focus:outline-none focus:border-indigo-500">
+              <option value="">All Primary Reasons</option>
+              <option value="INVENTORY_THROTTLE">INVENTORY_THROTTLE</option>
+              <option value="BUDGET_CIRCUIT_BREAKER">BUDGET_CIRCUIT_BREAKER</option>
+              <option value="DELTA_CAP_DOWN">DELTA_CAP_DOWN</option>
+              <option value="DELTA_CAP_UP">DELTA_CAP_UP</option>
+              <option value="FLOOR_CLAMP">FLOOR_CLAMP</option>
+              <option value="CEILING_CLAMP">CEILING_CLAMP</option>
+              <option value="OPTIMAL_REPRICE">OPTIMAL_REPRICE</option>
+            </select>
+            <input type="text" x-model="termFilter" @input.debounce.300ms="loadDecisions(activeRunId)" placeholder="Search literal term..." class="bg-white border border-slate-300 rounded-lg px-3 py-1.5 w-64 text-slate-900 placeholder-slate-400 focus:outline-none focus:border-indigo-500" />
+          </div>
+
+          <div class="rounded-2xl border border-slate-200 bg-white overflow-x-auto shadow-sm">
+            <table class="w-full text-xs">
+              <thead class="bg-slate-50 text-slate-500 border-b border-slate-200">
+                <tr>
+                  <th class="px-3.5 py-2.5 text-left font-semibold">Search Term</th>
+                  <th class="px-3.5 py-2.5 text-right font-semibold">Clicks/Ord</th>
+                  <th class="px-3.5 py-2.5 text-right font-semibold">Prev</th>
+                  <th class="px-3.5 py-2.5 text-right font-semibold">Raw</th>
+                  <th class="px-3.5 py-2.5 text-right font-semibold">Final</th>
+                  <th class="px-3.5 py-2.5 text-left font-semibold">Primary Reason</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100">
+                <template x-for="row in decisions.slice(0, 120)" :key="row.decision_hour + row.campaign_id + row.search_term">
+                  <tr @click="selectedDecision = row" class="hover:bg-indigo-50/50 cursor-pointer transition">
+                    <td class="px-3.5 py-2 font-mono font-medium text-slate-900" x-text="row.search_term"></td>
+                    <td class="px-3.5 py-2 text-right font-mono text-slate-600" x-text="row.trailing_clicks + ' / ' + row.trailing_orders"></td>
+                    <td class="px-3.5 py-2 text-right font-mono text-slate-600" x-text="fmtCents(row.previous_bid_cents)"></td>
+                    <td class="px-3.5 py-2 text-right font-mono text-slate-400" x-text="fmtCents(row.raw_bid_cents)"></td>
+                    <td class="px-3.5 py-2 text-right font-mono font-bold text-indigo-700" x-text="row.final_bid_cents !== null ? fmtCents(row.final_bid_cents) : 'INELIGIBLE'"></td>
+                    <td class="px-3.5 py-2 font-mono text-slate-700" x-text="row.primary_reason"></td>
+                  </tr>
+                </template>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- Campaign Profitability & Anomalies -->
+        <section x-show="workspaceView === 'profit'" class="space-y-4">
+          <div class="rounded-2xl border border-slate-200 bg-white p-4 flex flex-wrap items-center justify-between gap-3 shadow-sm">
+            <div>
+              <h2 class="text-lg font-semibold text-slate-900">Campaign Profitability &amp; Anomalies</h2>
+              <p class="text-xs text-slate-500">Exact Decimal aggregation with zero float rounding drift and 14-day same-hour z-score detection.</p>
+            </div>
+            <div class="flex items-center gap-2 text-xs">
+              <select x-model="selectedCampaignId" class="bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 font-mono text-slate-800 focus:outline-none focus:border-indigo-500">
+                <option value="">-- Select Campaign --</option>
+                <template x-for="[cid, cname] in Object.entries(campaignNamesMap)" :key="cid">
+                  <option :value="cid" x-text="cname + ' (' + cid.slice(0,8) + ')'"></option>
+                </template>
+              </select>
+              <button @click="loadCampaignAnalytics()" :disabled="busy || !selectedCampaignId" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white font-medium shadow-sm transition">Analyze</button>
+            </div>
+          </div>
+
+          <template x-if="profitabilityResult">
+            <div class="grid grid-cols-2 md:grid-cols-6 gap-3 text-xs">
+              <div class="rounded-xl bg-white border border-slate-200 p-4 shadow-sm"><div class="text-slate-500">Spend</div><div class="text-lg font-mono font-bold text-slate-900 mt-1" x-text="fmtCents(profitabilityResult.spend_cents)"></div></div>
+              <div class="rounded-xl bg-white border border-slate-200 p-4 shadow-sm"><div class="text-slate-500">Revenue</div><div class="text-lg font-mono font-bold text-emerald-700 mt-1" x-text="fmtCents(profitabilityResult.revenue_cents)"></div></div>
+              <div class="rounded-xl bg-white border border-slate-200 p-4 shadow-sm"><div class="text-slate-500">Contribution</div><div class="text-lg font-mono font-bold text-sky-700 mt-1" x-text="fmtCents(profitabilityResult.contribution_profit_cents)"></div></div>
+              <div class="rounded-xl bg-white border border-slate-200 p-4 shadow-sm"><div class="text-slate-500">ACOS</div><div class="text-lg font-mono font-bold text-slate-900 mt-1" x-text="profitabilityResult.acos !== null ? (Number(profitabilityResult.acos) * 100).toFixed(2) + '%' : 'N/A'"></div></div>
+              <div class="rounded-xl bg-white border border-slate-200 p-4 shadow-sm"><div class="text-slate-500">ROAS</div><div class="text-lg font-mono font-bold text-slate-900 mt-1" x-text="profitabilityResult.roas !== null ? Number(profitabilityResult.roas).toFixed(2) + 'x' : 'N/A'"></div></div>
+              <div class="rounded-xl bg-amber-50 border border-amber-200 p-4 shadow-sm"><div class="text-amber-800 font-medium">TACOS</div><div class="text-sm font-mono font-bold text-amber-800 mt-1.5" x-text="profitabilityResult.tacos_status"></div></div>
+            </div>
+          </template>
+
+          <template x-if="anomalyResult">
+            <div class="rounded-2xl border border-slate-200 bg-white p-5 space-y-3 shadow-sm text-xs">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <h3 class="text-sm font-semibold text-slate-900">Spend &amp; CPC Anomaly Detection (&gt; 2.5σ)</h3>
+                <span class="px-2.5 py-0.5 rounded-full font-mono text-[11px]"
+                      :class="(anomalyResult.anomalies || []).length ? 'bg-rose-50 text-rose-700 border border-rose-200' : 'bg-emerald-50 text-emerald-700 border border-emerald-200'"
+                      x-text="(anomalyResult.anomalies || []).length + ' spike(s) detected'"></span>
+              </div>
+              <template x-if="!(anomalyResult.anomalies || []).length">
+                <p class="text-slate-500">No positive spend or CPC anomalies exceeded the threshold in this evaluation window.</p>
+              </template>
+              <template x-if="(anomalyResult.anomalies || []).length">
+                <div class="overflow-x-auto border border-slate-200 rounded-lg">
+                  <table class="w-full text-xs">
+                    <thead class="bg-slate-50 text-slate-500 border-b border-slate-200">
+                      <tr>
+                        <th class="px-3 py-2 text-left">Hour (UTC)</th>
+                        <th class="px-3 py-2 text-left">Metric</th>
+                        <th class="px-3 py-2 text-right">Observed</th>
+                        <th class="px-3 py-2 text-right">Baseline Mean</th>
+                        <th class="px-3 py-2 text-right">Z-Score</th>
+                      </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100">
+                      <template x-for="ev in anomalyResult.anomalies" :key="ev.hour_ts + ev.metric">
+                        <tr>
+                          <td class="px-3 py-2 font-mono text-slate-800" x-text="ev.hour_ts"></td>
+                          <td class="px-3 py-2 font-mono text-indigo-700" x-text="ev.metric"></td>
+                          <td class="px-3 py-2 text-right font-mono font-semibold text-slate-900" x-text="ev.observed_value"></td>
+                          <td class="px-3 py-2 text-right font-mono text-slate-600" x-text="ev.baseline_mean"></td>
+                          <td class="px-3 py-2 text-right font-mono font-bold text-rose-700" x-text="Number(ev.z_score).toFixed(2) + 'σ'"></td>
+                        </tr>
+                      </template>
+                    </tbody>
+                  </table>
+                </div>
+              </template>
+            </div>
+          </template>
+        </section>
+
+      </div>
+    </main>
+
+    <!-- BOTTOM CHAT COMPOSER -->
+    <footer class="border-t border-slate-200 bg-white/95 backdrop-blur px-4 sm:px-6 py-3 shrink-0 shadow-[0_-1px_3px_rgba(15,23,42,0.03)]">
+      <div class="max-w-4xl mx-auto space-y-2.5">
+        <!-- Attachment & Starter Chips Row -->
+        <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <label class="cursor-pointer px-3 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-medium transition">
+              <span>+ Search Term Report (.csv/.xlsx)</span>
+              <input type="file" accept=".csv,.xlsx" class="hidden" @change="onReportAttached($event)" />
+            </label>
+            <label class="cursor-pointer px-3 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-medium transition">
+              <span>+ SKU Economics (.csv/.xlsx)</span>
+              <input type="file" accept=".csv,.xlsx" class="hidden" @change="onEconomicsAttached($event)" />
+            </label>
+            <template x-if="reportFile">
+              <span class="px-2.5 py-1 rounded-md bg-slate-100 border border-slate-200 font-mono text-[11px] text-slate-700" x-text="reportFile.name"></span>
+            </template>
+            <template x-if="economicsFile">
+              <span class="px-2.5 py-1 rounded-md bg-emerald-50 border border-emerald-200 font-mono text-[11px] text-emerald-700" x-text="economicsFile.name"></span>
+            </template>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button @click="sendStarter('anomalies')" class="px-2.5 py-1 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium transition">Why did spend spike?</button>
+            <button @click="sendStarter('explain_top_cut')" class="px-2.5 py-1 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium transition">Explain largest bid cut</button>
+            <button @click="sendStarter('ambiguous')" class="px-2.5 py-1 rounded-full bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 font-medium transition">Test ambiguity refusal</button>
+          </div>
+        </div>
+
+        <!-- Prompt Input Bar -->
+        <form @submit.prevent="submitChatTurn()" class="flex items-end gap-2">
+          <textarea x-model="agentPrompt"
+                    @keydown.enter.exact.prevent="submitChatTurn()"
+                    rows="2"
+                    placeholder="Ask Clara about campaign profitability, spend anomalies, bid guardrails, or attach a Search Term Report..."
+                    class="flex-1 resize-none bg-slate-50 border border-slate-300 focus:bg-white focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15 focus:outline-none rounded-xl px-3.5 py-2.5 text-sm text-slate-900 placeholder-slate-400 transition"></textarea>
+          <button type="submit"
+                  :disabled="busy || !agentPrompt.trim()"
+                  class="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-sm font-semibold text-white shadow-sm shrink-0 transition">
+            <span x-text="busy ? 'Thinking...' : 'Ask'"></span>
+          </button>
+        </form>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Mathematical Reconstruction Drawer Modal -->
+  <div x-show="selectedDecision" class="fixed inset-0 z-50 bg-slate-900/35 backdrop-blur-sm flex justify-end" @click.self="selectedDecision=null">
+    <div class="w-full max-w-xl bg-white border-l border-slate-200 h-full overflow-y-auto p-6 space-y-5 shadow-2xl" x-show="selectedDecision">
+      <div class="flex items-start justify-between border-b border-slate-100 pb-4">
+        <div>
+          <span class="text-xs font-mono font-semibold text-indigo-600 uppercase">Mathematical Audit Reconstruction</span>
+          <h3 class="text-lg font-semibold text-slate-900 font-mono mt-1" x-text="selectedDecision?.search_term"></h3>
+        </div>
+        <button @click="selectedDecision=null" class="text-slate-500 hover:text-slate-900 border border-slate-200 rounded-lg px-2.5 py-1 text-xs font-medium">Close</button>
+      </div>
+
+      <div class="grid grid-cols-2 gap-3 text-xs font-mono">
+        <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200"><div class="text-slate-500 font-sans">alpha0 / beta0</div><div class="text-slate-900 font-semibold mt-1" x-text="Number(selectedDecision?.alpha0||0).toFixed(4) + ' / ' + Number(selectedDecision?.beta0||0).toFixed(4)"></div></div>
+        <div class="p-3.5 rounded-xl bg-emerald-50/60 border border-emerald-200"><div class="text-emerald-800 font-sans">selected_cvr</div><div class="text-emerald-700 font-bold mt-1" x-text="Number(selectedDecision?.selected_cvr||0).toFixed(6)"></div></div>
+        <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200"><div class="text-slate-500 font-sans">AOV &amp; Margin</div><div class="text-slate-900 font-semibold mt-1" x-text="fmtCents(selectedDecision?.aov_cents) + ' (' + selectedDecision?.aov_source + ') • ' + (Number(selectedDecision?.margin_fraction||0)*100).toFixed(1) + '%'"></div></div>
+        <div class="p-3.5 rounded-xl bg-indigo-50/60 border border-indigo-200"><div class="text-indigo-800 font-sans">Pre-Round / Final Bid</div><div class="text-indigo-700 font-bold mt-1" x-text="Number(selectedDecision?.pre_round_bid_cents||0).toFixed(3) + 'c → ' + (selectedDecision?.final_bid_cents ?? 'None') + 'c'"></div></div>
+      </div>
+
+      <div class="space-y-2 text-xs">
+        <div class="font-semibold text-slate-800">Ordered Guardrail Stage Transitions</div>
+        <div class="p-4 rounded-xl bg-slate-50 border border-slate-200 font-mono space-y-2 text-slate-700">
+          <div>1. Inventory: <span class="font-semibold text-slate-900" x-text="Number(selectedDecision?.inv_before_bid_cents||0).toFixed(2) + 'c → ' + Number(selectedDecision?.inv_after_bid_cents||0).toFixed(2) + 'c'"></span></div>
+          <div>2. Budget Breaker: <span class="font-semibold text-slate-900" x-text="Number(selectedDecision?.budget_before_bid_cents||0).toFixed(2) + 'c → ' + Number(selectedDecision?.budget_after_bid_cents||0).toFixed(2) + 'c'"></span></div>
+          <div>3. +/-20% Delta Cap: <span class="font-semibold text-slate-900" x-text="Number(selectedDecision?.delta_before_bid_cents||0).toFixed(2) + 'c → ' + Number(selectedDecision?.delta_after_bid_cents||0).toFixed(2) + 'c'"></span></div>
+          <div>4. Bounds [10, 500]: <span class="font-semibold text-slate-900" x-text="Number(selectedDecision?.bounds_before_bid_cents||0).toFixed(2) + 'c → ' + Number(selectedDecision?.bounds_after_bid_cents||0).toFixed(2) + 'c'"></span></div>
+        </div>
+        <div class="text-xs font-mono text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2" x-show="(selectedDecision?.bypassed_constraints||[]).length" x-text="'Bypassed: ' + (selectedDecision?.bypassed_constraints||[]).join(', ')"></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    function adquantChatApp() {
+      const SESSION_STORAGE_KEY = 'adquant_byok_session_v1';
+
+      function escapeHtml(raw) {
+        return String(raw || '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+      }
+
+      function formatInline(escaped) {
+        return escaped
+          .replace(/`([^`]+)`/g, '<code class="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-[12px] text-indigo-700">$1</code>')
+          .replace(/\*\*([^*]+)\*\*/g, '<strong class="font-semibold text-slate-900">$1</strong>')
+          .replace(/\*([^*]+)\*/g, '<em class="italic text-slate-700">$1</em>');
+      }
+
+      function renderMarkdownSafe(text) {
+        const lines = escapeHtml(text).split(/\r?\n/);
+        const out = [];
+        let i = 0;
+        while (i < lines.length) {
+          const line = lines[i].trim();
+          if (!line) { i++; continue; }
+
+          // Markdown table
+          if (line.startsWith('|') && i + 1 < lines.length && /^\|[\s:-]+\|/.test(lines[i + 1].trim())) {
+            const headers = line.split('|').slice(1, -1).map(c => c.trim());
+            i += 2;
+            const rows = [];
+            while (i < lines.length && lines[i].trim().startsWith('|')) {
+              rows.push(lines[i].trim().split('|').slice(1, -1).map(c => c.trim()));
+              i++;
+            }
+            const thead = '<thead><tr>' + headers.map(h => `<th>${formatInline(h)}</th>`).join('') + '</tr></thead>';
+            const tbody = '<tbody>' + rows.map(r => '<tr>' + r.map(c => `<td>${formatInline(c)}</td>`).join('') + '</tr>').join('') + '</tbody>';
+            out.push(`<div class="overflow-x-auto"><table>${thead}${tbody}</table></div>`);
+            continue;
+          }
+
+          if (line.startsWith('### ')) {
+            out.push(`<h3>${formatInline(line.slice(4))}</h3>`);
+            i++; continue;
+          }
+          if (line.startsWith('## ')) {
+            out.push(`<h2>${formatInline(line.slice(3))}</h2>`);
+            i++; continue;
+          }
+          if (line.startsWith('&gt; ')) {
+            out.push(`<blockquote>${formatInline(line.slice(5))}</blockquote>`);
+            i++; continue;
+          }
+          if (/^[-*•]\s+/.test(line)) {
+            const items = [];
+            while (i < lines.length && /^[-*•]\s+/.test(lines[i].trim())) {
+              items.push(`<li>${formatInline(lines[i].trim().replace(/^[-*•]\s+/, ''))}</li>`);
+              i++;
+            }
+            out.push(`<ul>${items.join('')}</ul>`);
+            continue;
+          }
+          if (/^\d+\.\s+/.test(line)) {
+            const items = [];
+            while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
+              items.push(`<li>${formatInline(lines[i].trim().replace(/^\d+\.\s+/, ''))}</li>`);
+              i++;
+            }
+            out.push(`<ol>${items.join('')}</ol>`);
+            continue;
+          }
+
+          const para = [];
+          while (
+            i < lines.length &&
+            lines[i].trim() &&
+            !lines[i].trim().startsWith('##') &&
+            !lines[i].trim().startsWith('|') &&
+            !/^[-*•]\s+/.test(lines[i].trim()) &&
+            !/^\d+\.\s+/.test(lines[i].trim())
+          ) {
+            para.push(formatInline(lines[i].trim()));
+            i++;
+          }
+          out.push(`<p>${para.join('<br/>')}</p>`);
+        }
+        return out.join('');
+      }
+
+      return {
+        introDismissed: false,
+        showOverview: false,
+        sessionConfigured: false,
+        showKeyModal: false,
+        verifying: false,
+        verifyError: '',
+        busy: false,
+        workspaceView: 'chat',
+        statusBanner: '',
+        statusError: false,
+        storageBackend: 'auto',
+
+        catalog: {
+          gemini: ['gemini-3.5-flash-lite', 'gemini-2.5-pro', 'gemini-2.5-flash'],
+          openai: ['gpt-4.1', 'o4-mini', 'gpt-4o'],
+          anthropic: ['claude-sonnet-4-5', 'claude-haiku-4-5'],
+          grok: ['grok-3', 'grok-3-mini'],
+          deterministic: ['deterministic-v1'],
+        },
+        draft: { provider: 'gemini', model: 'gemini-3.5-flash-lite', apiKey: '' },
+        session: { provider: 'deterministic', model: 'deterministic-v1', apiKey: '' },
+
+        snapshotId: '',
+        activeRunId: '',
+        snapshotsList: [],
+        runsList: [],
+        campaignNamesMap: {},
+        selectedCampaignId: '',
+
+        reportFile: null,
+        economicsFile: null,
+        confirmDefaults: { price: 49.99, marginPct: 40.0, inventoryUnits: 120, dailyBudget: 100.0 },
+
+        diffReport: null,
+        decisions: [],
+        selectedDecision: null,
+        reasonFilter: '',
+        termFilter: '',
+        profitabilityResult: null,
+        anomalyResult: null,
+
+        agentPrompt: '',
+        chatMessages: [],
+        expandedChatTrace: {},
+
+        formatMessageHtml(text) {
+          return renderMarkdownSafe(text);
+        },
+
+        providerLabel(p) {
+          return { gemini: 'Google Gemini', openai: 'OpenAI', anthropic: 'Anthropic Claude', grok: 'xAI Grok' }[p] || p;
+        },
+
+        selectProvider(p) {
+          this.draft.provider = p;
+          const models = this.catalog[p] || [];
+          this.draft.model = models[0] || '';
+          this.verifyError = '';
+        },
+
+        openKeyModal() {
+          this.draft.provider = this.session.provider === 'deterministic' ? 'gemini' : this.session.provider;
+          this.draft.model = this.session.provider === 'deterministic'
+            ? (this.catalog.gemini[0] || 'gemini-3.5-flash-lite')
+            : this.session.model;
+          this.draft.apiKey = this.session.apiKey || '';
+          this.verifyError = '';
+          this.showKeyModal = true;
+        },
+
+        async bootstrap() {
+          try {
+            const [pRes, hRes] = await Promise.all([fetch('/v1/agent/providers'), fetch('/health/ready')]);
+            if (pRes.ok) {
+              const pData = await pRes.json();
+              if (pData.providers) this.catalog = pData.providers;
+            }
+            if (hRes.ok) {
+              const hData = await hRes.json();
+              if (hData.storage_backend) this.storageBackend = hData.storage_backend;
+            }
+          } catch {}
+
+          const savedRaw = window.sessionStorage.getItem(SESSION_STORAGE_KEY);
+          if (savedRaw) {
+            try {
+              const parsed = JSON.parse(savedRaw);
+              if (parsed && parsed.provider) {
+                this.session = {
+                  provider: parsed.provider,
+                  model: parsed.model || (this.catalog[parsed.provider] || [])[0] || 'deterministic-v1',
+                  apiKey: parsed.apiKey || '',
+                };
+                this.sessionConfigured = true;
+              }
+            } catch {}
+          }
+          await this.refreshLists();
+        },
+
+        async verifyAndEnter() {
+          this.verifying = true;
+          this.verifyError = '';
+          try {
+            const resp = await fetch('/v1/agent/verify-key', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                provider: this.draft.provider,
+                model: this.draft.model,
+                api_key: this.draft.apiKey.trim(),
+              }),
+            });
+            const data = await resp.json();
+            if (!resp.ok || !data.valid) {
+              throw new Error(data.message || data?.error?.message || 'API key verification failed');
+            }
+            this.session = {
+              provider: data.provider,
+              model: data.model,
+              apiKey: this.draft.apiKey.trim(),
+            };
+            window.sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(this.session));
+            this.sessionConfigured = true;
+            this.showKeyModal = false;
+            this.statusError = false;
+            this.statusBanner = data.message;
+          } catch (e) {
+            this.verifyError = e.message;
+          } finally {
+            this.verifying = false;
+          }
+        },
+
+        async enterDeterministicMode() {
+          this.session = { provider: 'deterministic', model: 'deterministic-v1', apiKey: '' };
+          window.sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(this.session));
+          this.sessionConfigured = true;
+          this.showKeyModal = false;
+          this.statusError = false;
+          this.statusBanner = 'Entered Offline Deterministic Mode (zero API keys stored).';
+        },
+
+        fmtCents(cents) {
+          if (cents === null || cents === undefined) return 'N/A';
+          return '$' + (Number(cents) / 100).toFixed(2);
+        },
+
+        toggleChatTrace(msgId, idx) {
+          this.expandedChatTrace[msgId] = this.expandedChatTrace[msgId] === idx ? null : idx;
+        },
+
+        pushChat(msg) {
+          this.chatMessages.push({ id: `${Date.now()}-${Math.random()}`, ...msg });
+        },
+
+        async refreshLists() {
+          try {
+            const [sRes, rRes] = await Promise.all([fetch('/v1/snapshots'), fetch('/v1/runs')]);
+            if (sRes.ok) {
+              this.snapshotsList = await sRes.json();
+              if (!this.snapshotId && this.snapshotsList.length) {
+                this.snapshotId = this.snapshotsList[0].snapshot_id;
+                this.refreshSnapshotStats();
+              }
+            }
+            if (rRes.ok) this.runsList = await rRes.json();
+          } catch {}
+        },
+
+        refreshSnapshotStats() {
+          const snap = this.snapshotsList.find(s => s.snapshot_id === this.snapshotId);
+          this.campaignNamesMap = snap?.manifest_json?.campaign_names || {};
+          const keys = Object.keys(this.campaignNamesMap);
+          if (keys.length && !keys.includes(this.selectedCampaignId)) {
+            this.selectedCampaignId = keys[0];
+          }
+        },
+
+        onReportAttached(ev) {
+          this.reportFile = ev.target.files?.[0] || null;
+          if (!this.reportFile) return;
+          this.promptMappingChoice();
+        },
+
+        onEconomicsAttached(ev) {
+          this.economicsFile = ev.target.files?.[0] || null;
+          if (this.reportFile) this.promptMappingChoice();
+        },
+
+        promptMappingChoice() {
+          this.workspaceView = 'chat';
+          this.statusError = false;
+          const atts = [this.reportFile.name];
+          if (this.economicsFile) atts.push(this.economicsFile.name);
+          this.pushChat({
+            role: 'user',
+            text: `Uploaded ${this.reportFile.name} for inspection.`,
+            attachments: atts,
+          });
+          this.pushChat({
+            role: 'assistant',
+            metaLabel: 'schema-mapping-choice',
+            text: `File **${this.reportFile.name}** is ready. Choose how you want to map its columns before confirming and running the bidding engine:`,
+            mappingChoiceCard: {
+              reportName: this.reportFile.name,
+              economicsName: this.economicsFile ? this.economicsFile.name : null,
+              selectedMode: null,
+            },
+          });
+        },
+
+        async chooseMappingMode(choiceMsg, mode) {
+          if (choiceMsg?.mappingChoiceCard) {
+            choiceMsg.mappingChoiceCard.selectedMode = mode;
+          }
+          await this.inspectAttachedFiles(mode);
+        },
+
+        async inspectAttachedFiles(mappingMode = 'llm') {
+          if (!this.reportFile) return;
+          this.busy = true;
+          this.statusError = false;
+          this.workspaceView = 'chat';
+
+          try {
+            const fd = new FormData();
+            fd.append('report_file', this.reportFile);
+            if (this.economicsFile) fd.append('economics_file', this.economicsFile);
+            const hdrs = {
+              'X-Mapping-Mode': mappingMode,
+              'X-LLM-Provider': this.session.provider,
+              'X-LLM-Model': this.session.model,
+            };
+            if (this.session.apiKey) hdrs['X-LLM-API-Key'] = this.session.apiKey;
+            const resp = await fetch('/v1/ingest/inspect', { method: 'POST', headers: hdrs, body: fd });
+            const data = await resp.json();
+            if (!resp.ok) throw new Error(data?.error?.message || 'Report inspection failed');
+
+            const pd = data.proposed_defaults || {};
+            this.confirmDefaults = {
+              price: Number(pd.default_price || 49.99),
+              marginPct: Number(pd.default_margin_pct || 40.0),
+              inventoryUnits: Number(pd.default_inventory_units || 120),
+              dailyBudget: Number(pd.default_daily_budget || 100.0),
+            };
+            const editableMap = {};
+            const mappingsObj = data.proposed_column_mapping?.mappings || {};
+            for (const [k, v] of Object.entries(mappingsObj)) {
+              editableMap[k] = v?.source_column || '';
+            }
+
+            let summaryText = '';
+            if (mappingMode === 'manual') {
+              summaryText = `**Manual Column Mapping** ready for \`${data.report_filename}\` (${data.row_count} rows). Select the matching column for each required field (\`*\`), optionally preview 3 sample rows, and click **Approve Mapping & Run Engine**.`;
+            } else if (data.needs_column_mapping_confirmation) {
+              summaryText = `**LLM-Based Semantic Mapping** (${data.proposed_column_mapping?.mapper_mode || 'llm'}) analyzed headers + 3 sample rows for \`${data.report_filename}\`. Review the inferred mappings & rationales below, adjust any field if needed, and click **Approve Mapping & Run Engine**.`;
+            } else if (data.needs_economics_confirmation) {
+              summaryText = `Inspected **${data.row_count} rows** (\`${data.start_date}\` to \`${data.end_date}\`) across **${data.distinct_campaigns} campaigns**. Review & confirm the proposed unit economics below to seal and run \`v1\` vs \`v2\`.`;
+            } else {
+              summaryText = `Inspected **${data.row_count} rows** and aligned **${data.distinct_skus} SKUs** from \`${this.economicsFile?.name}\`. Click **Confirm & Run Engine** to seal and compare policies.`;
+            }
+
+            this.pushChat({
+              role: 'assistant',
+              metaLabel: mappingMode === 'manual'
+                ? 'manual-column-mapping (zero-llm)'
+                : (data.needs_column_mapping_confirmation ? 'llm-semantic-schema-mapper + inspect' : 'inspect_uploaded_report (read-only)'),
+              text: summaryText,
+              inspectionCard: data,
+              editableMapping: editableMap,
+              showSamplePreview: mappingMode === 'manual',
+              confirmError: '',
+              confirmed: false,
+            });
+          } catch (e) {
+            this.statusError = true;
+            this.statusBanner = e.message;
+          } finally {
+            this.busy = false;
+          }
+        },
+
+        async confirmAndRunEngine(msgObj) {
+          if (msgObj) msgObj.confirmError = '';
+          if (msgObj?.inspectionCard?.needs_column_mapping_confirmation && msgObj.editableMapping) {
+            const requiredFields = ['campaign_name', 'search_term', 'impressions', 'clicks', 'spend', 'sales', 'orders', 'start_date'];
+            const missing = requiredFields.filter(f => !msgObj.editableMapping[f] || !String(msgObj.editableMapping[f]).trim());
+            if (missing.length) {
+              const errMsg = `Please map all required columns before running: ${missing.join(', ')}.`;
+              msgObj.confirmError = errMsg;
+              this.statusError = true;
+              this.statusBanner = errMsg;
+              return;
+            }
+          }
+          this.busy = true;
+          this.statusError = false;
+          try {
+            const fd = new FormData();
+            if (this.reportFile) {
+              fd.append('report_file', this.reportFile);
+              if (this.economicsFile) fd.append('economics_file', this.economicsFile);
+              if (msgObj?.inspectionCard?.needs_column_mapping_confirmation && msgObj.editableMapping) {
+                const cleanMap = {};
+                for (const [k, v] of Object.entries(msgObj.editableMapping)) {
+                  if (v && String(v).trim()) cleanMap[k] = String(v).trim();
+                }
+                fd.append('column_mapping', JSON.stringify(cleanMap));
+              }
+              fd.append('default_price', String(this.confirmDefaults.price));
+              fd.append('default_margin_pct', String(this.confirmDefaults.marginPct));
+              fd.append('default_inventory_units', String(this.confirmDefaults.inventoryUnits));
+              fd.append('default_daily_budget', String(this.confirmDefaults.dailyBudget));
+            } else {
+              fd.append('use_bundled_examples', 'true');
+            }
+            const resp = await fetch('/v1/ingest/confirm-and-run', { method: 'POST', body: fd });
+            const data = await resp.json();
+            if (!resp.ok) throw new Error(data?.error?.message || 'Confirm and run failed');
+
+            msgObj.confirmed = true;
+            this.snapshotId = data.snapshot.snapshot_id;
+            this.campaignNamesMap = data.snapshot.campaign_names || {};
+            const cKeys = Object.keys(this.campaignNamesMap);
+            if (cKeys.length) this.selectedCampaignId = cKeys[0];
+            this.diffReport = data.dry_run;
+            this.activeRunId = data.dry_run.candidate_run_id;
+            await Promise.all([this.loadDecisions(data.dry_run.candidate_run_id), this.refreshLists()]);
+
+            this.pushChat({
+              role: 'assistant',
+              metaLabel: 'confirm-and-run (v1 vs v2 replay)',
+              text: `### Snapshot Sealed & Replay Complete\n- **Snapshot ID:** \`${data.snapshot.snapshot_id}\` (**${data.snapshot.entity_count}** entities)\n- **Policy Comparison:** \`v1\` vs \`v2\` observational replay finished with **${data.dry_run.changed_decision_count}** changed decisions out of **${data.dry_run.decision_count}**.\n- Click any divergence row below to inspect its exact Beta-Binomial posterior and guardrail trace.`,
+              replayCard: data.dry_run,
+            });
+          } catch (e) {
+            if (msgObj) msgObj.confirmError = e.message;
+            this.statusError = true;
+            this.statusBanner = e.message;
+          } finally {
+            this.busy = false;
+          }
+        },
+
+        async loadBundledExamples() {
+          this.busy = true;
+          this.statusError = false;
+          this.workspaceView = 'chat';
+          try {
+            const resp = await fetch('/v1/ingest/confirm-and-run', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ use_bundled_examples: true, snapshot_name: 'examples-34d', replace: true }),
+            });
+            const data = await resp.json();
+            if (!resp.ok) throw new Error(data?.error?.message || 'Failed loading bundled examples');
+            this.snapshotId = data.snapshot.snapshot_id;
+            this.campaignNamesMap = data.snapshot.campaign_names || {};
+            const cKeys = Object.keys(this.campaignNamesMap);
+            if (cKeys.length) this.selectedCampaignId = cKeys[0];
+            this.diffReport = data.dry_run;
+            this.activeRunId = data.dry_run.candidate_run_id;
+            await Promise.all([this.loadDecisions(data.dry_run.candidate_run_id), this.refreshLists()]);
+            this.pushChat({
+              role: 'assistant',
+              metaLabel: 'bundled-examples + v1/v2 replay',
+              text: `### Bundled Sample Report Loaded\n- Sealed **${data.snapshot.entity_count} entities** from \`examples/\` and completed \`v1\` vs \`v2\` observational replay (**${data.dry_run.changed_decision_count}** bid changes).\n- You can now ask Clara about profitability, spend spikes, or click any row below to audit.`,
+              replayCard: data.dry_run,
+            });
+          } catch (e) {
+            this.statusError = true;
+            this.statusBanner = e.message;
+          } finally {
+            this.busy = false;
+          }
+        },
+
+        async loadSyntheticDemo() {
+          this.busy = true;
+          this.statusError = false;
+          try {
+            const resp = await fetch('/v1/ingest/demo', { method: 'POST' });
+            const data = await resp.json();
+            if (!resp.ok) throw new Error(data?.error?.message || 'Failed seeding demo');
+            this.snapshotId = data.snapshot_id;
+            await this.refreshLists();
+            this.statusBanner = `Seeded deterministic demo snapshot (${data.entity_count} entities).`;
+          } catch (e) {
+            this.statusError = true;
+            this.statusBanner = e.message;
+          } finally {
+            this.busy = false;
+          }
+        },
+
+        async runComparison() {
+          if (!this.snapshotId) return;
+          this.busy = true;
+          this.statusError = false;
+          try {
+            const resp = await fetch('/v1/dry-run', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ baseline_policy_version: 'v1', candidate_policy_version: 'v2', snapshot_id: this.snapshotId, random_seed: 42 }),
+            });
+            const data = await resp.json();
+            if (!resp.ok) throw new Error(data?.error?.message || 'Replay failed');
+            this.diffReport = data;
+            this.activeRunId = data.candidate_run_id;
+            await Promise.all([this.loadDecisions(data.candidate_run_id), this.refreshLists()]);
+          } catch (e) {
+            this.statusError = true;
+            this.statusBanner = e.message;
+          } finally {
+            this.busy = false;
+          }
+        },
+
+        async executeSingleHourRun() {
+          if (!this.snapshotId) return;
+          const snap = this.snapshotsList.find(s => s.snapshot_id === this.snapshotId);
+          const hourIso = snap?.eval_start_ts || '2026-06-01T00:00:00Z';
+          this.busy = true;
+          this.statusError = false;
+          try {
+            const resp = await fetch('/v1/bidding/run', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ decision_hour: hourIso, policy_version: 'v2', snapshot_id: this.snapshotId, random_seed: 42 }),
+            });
+            const data = await resp.json();
+            if (!resp.ok) throw new Error(data?.error?.message || 'Bidding run failed');
+            this.activeRunId = data.run_id;
+            await Promise.all([this.loadDecisions(data.run_id), this.refreshLists()]);
+          } catch (e) {
+            this.statusError = true;
+            this.statusBanner = e.message;
+          } finally {
+            this.busy = false;
+          }
+        },
+
+        async loadDecisions(runId) {
+          if (!runId) return;
+          const params = new URLSearchParams({ limit: '500' });
+          if (this.reasonFilter) params.set('primary_reason', this.reasonFilter);
+          if (this.termFilter.trim()) params.set('search_term', this.termFilter.trim());
+          const resp = await fetch(`/v1/runs/${runId}/decisions?${params.toString()}`);
+          if (resp.ok) {
+            const body = await resp.json();
+            this.decisions = body.items || [];
+          }
+        },
+
+        async loadCampaignAnalytics() {
+          if (!this.selectedCampaignId) return;
+          this.busy = true;
+          this.statusError = false;
+          try {
+            const snap = this.snapshotsList.find(s => s.snapshot_id === this.snapshotId);
+            const q = new URLSearchParams({ campaign_id: this.selectedCampaignId });
+            if (this.snapshotId) q.set('snapshot_id', this.snapshotId);
+            const startTs = snap?.eval_start_ts || this.diffReport?.eval_start_ts;
+            const endTs = snap?.eval_end_ts || this.diffReport?.eval_end_ts;
+            if (startTs && endTs) {
+              q.set('start_ts', startTs);
+              q.set('end_ts', endTs);
+            }
+            const [pRes, aRes] = await Promise.all([
+              fetch(`/v1/metrics/profitability?${q.toString()}`),
+              fetch(`/v1/metrics/anomalies?${q.toString()}`),
+            ]);
+            if (pRes.ok) {
+              this.profitabilityResult = await pRes.json();
+            } else {
+              const err = await pRes.json().catch(() => ({}));
+              this.statusError = true;
+              this.statusBanner = err?.error?.message || `Profitability query failed (HTTP ${pRes.status})`;
+            }
+            if (aRes.ok) {
+              this.anomalyResult = await aRes.json();
+            } else {
+              const err = await aRes.json().catch(() => ({}));
+              if (!this.statusBanner) {
+                this.statusError = true;
+                this.statusBanner = err?.error?.message || `Anomaly query failed (HTTP ${aRes.status})`;
+              }
+            }
+          } catch (e) {
+            this.statusError = true;
+            this.statusBanner = e.message;
+          } finally {
+            this.busy = false;
+          }
+        },
+
+        inspectDecisionFromDiff(diffRow, runId) {
+          const match = this.decisions.find(d => d.campaign_id === diffRow.campaign_id && d.search_term === diffRow.search_term && d.decision_hour === diffRow.decision_hour);
+          if (match) {
+            this.selectedDecision = match;
+          } else {
+            this.loadDecisions(runId);
+            this.workspaceView = 'bids';
+          }
+        },
+
+        async sendStarter(kind) {
+          let extra = {};
+          if (kind === 'explain_top_cut') {
+            this.agentPrompt = 'Explain the top bid change and guardrail stage trace';
+            const row = this.decisions?.[0];
+            if (row) {
+              extra = { sku_id: row.sku_id, search_term: row.search_term, decision_hour: row.decision_hour, campaign_id: row.campaign_id, run_id: this.activeRunId || null };
+            }
+          } else if (kind === 'anomalies') {
+            this.agentPrompt = 'Why did spend spike on this campaign and what audit reasons were active?';
+          } else if (kind === 'ambiguous') {
+            this.agentPrompt = 'Explain why bid changed without campaign scope';
+            const row = this.decisions?.[0];
+            extra = { campaign_id: null, sku_id: row?.sku_id || 'SKU-GRINDER-PRO', search_term: row?.search_term || 'espresso burr grinder', decision_hour: row?.decision_hour || '2026-06-01T00:00:00Z', run_id: null };
+          }
+          await this.submitChatTurn(extra);
+        },
+
+        async submitChatTurn(overrideCtx = {}) {
+          const q = (this.agentPrompt || '').trim();
+          if (!q) return;
+          this.agentPrompt = '';
+          this.workspaceView = 'chat';
+          this.pushChat({ role: 'user', text: q });
+          this.busy = true;
+          this.statusError = false;
+
+          try {
+            const payload = {
+              question: q,
+              snapshot_id: this.snapshotId || null,
+              campaign_id: overrideCtx.hasOwnProperty('campaign_id') ? overrideCtx.campaign_id : (this.selectedCampaignId || null),
+              sku_id: overrideCtx.sku_id || null,
+              search_term: overrideCtx.search_term || null,
+              decision_hour: overrideCtx.decision_hour || null,
+              baseline_run_id: this.diffReport?.baseline_run_id || null,
+              candidate_run_id: this.diffReport?.candidate_run_id || null,
+              run_id: overrideCtx.hasOwnProperty('run_id') ? overrideCtx.run_id : (this.activeRunId || null),
+            };
+            const headers = {
+              'Content-Type': 'application/json',
+              'X-LLM-Provider': this.session.provider,
+              'X-LLM-Model': this.session.model,
+            };
+            if (this.session.apiKey) {
+              headers['X-LLM-API-Key'] = this.session.apiKey;
+            }
+            const resp = await fetch('/v1/agent/ask', {
+              method: 'POST',
+              headers,
+              body: JSON.stringify(payload),
+            });
+            const data = await resp.json();
+            if (!resp.ok) throw new Error(data?.error?.message || 'Agent request failed');
+            this.pushChat({
+              role: 'assistant',
+              metaLabel: `${data.provider}${data.model ? ' / ' + data.model : ''} (${data.execution_mode})`,
+              text: data.answer,
+              toolTraces: data.tool_traces || [],
+              citedDollars: data.cited_currency_amounts || [],
+              citedReasons: data.cited_reason_codes || [],
+              groundingGateTriggered: Boolean(data.grounding_gate_triggered),
+            });
+          } catch (e) {
+            this.statusError = true;
+            this.statusBanner = e.message;
+          } finally {
+            this.busy = false;
+          }
+        },
+      };
+    }
+  </script>
+</body>
+</html>

@@ -14,6 +14,7 @@ dependencies = [
     "numpy>=2.1.0,<3.0.0",
     "fastmcp>=2.0.0,<3.0.0",
     "typer>=0.12.0,<1.0.0",
+    "openpyxl>=3.1.0,<4.0.0",
 ]
 
 [project.scripts]
@@ -52,7 +53,7 @@ disallow_untyped_defs = true
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
-module = ["clickhouse_connect", "clickhouse_connect.*"]
+module = ["clickhouse_connect", "clickhouse_connect.*", "openpyxl", "openpyxl.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

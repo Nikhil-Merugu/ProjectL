@@ -6,6 +6,7 @@ from uuid import UUID
 
 from adquant.config import Settings, get_settings
 from adquant.db.clickhouse import ClickHouseRepository
+from adquant.db.local_session import resolve_pg_ch
 from adquant.db.models import BidDecisionRow, ensure_utc
 from adquant.errors import AdquantError, ErrorCode
 from adquant.metrics.models import BidExplanationResult
@@ -103,8 +104,7 @@ async def explain_bid(
         ctx.authorize_run(rid)
 
     cfg = settings or get_settings()
-    owns_ch = ch_repo is None
-    ch = ch_repo or ClickHouseRepository(cfg)
+    _pg, ch, _owns_pg, owns_ch = resolve_pg_ch(cfg, ch_repo=ch_repo)
     if owns_ch:
         ch.open()
 
