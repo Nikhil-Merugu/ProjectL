@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import socket
+import tempfile
 import threading
 from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 from uuid import UUID
 
@@ -47,6 +49,11 @@ _ORIG_CH_OPEN = ClickHouseRepository.open
 
 _DEFAULT_V1 = PolicyConfig(prior_strength=20, target_profit_factor=0.8)
 _DEFAULT_V2 = PolicyConfig(prior_strength=40, target_profit_factor=0.7)
+_VALID_RUN_TYPES: tuple[Literal["bidding", "dry_run_policy", "dry_run_comparison"], ...] = (
+    "bidding",
+    "dry_run_policy",
+    "dry_run_comparison",
+)
 
 
 def _default_policies() -> dict[str, PolicyRecord]:
@@ -201,10 +208,14 @@ class LocalSessionStore:
                     str(k): v.model_dump(mode="json") for k, v in self.replay_reports.items()
                 },
             }
-            self._session_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = self._session_path.with_suffix(self._session_path.suffix + ".tmp")
-            tmp_path.write_text(json.dumps(payload), encoding="utf-8")
-            tmp_path.replace(self._session_path)
+            try:
+                self._session_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path = self._session_path.with_suffix(self._session_path.suffix + ".tmp")
+                tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+                tmp_path.replace(self._session_path)
+            except OSError:
+                # Serverless runtimes (e.g. Vercel /var/task) may mount CWD read-only.
+                return
 
 
 _STORE_CACHE: dict[str, LocalSessionStore] = {}
@@ -215,7 +226,10 @@ def get_local_session_store(settings: Settings) -> LocalSessionStore:
     raw_file = (settings.session_file or "").strip()
     if not raw_file or raw_file == ":memory:":
         return LocalSessionStore(session_path=None)
-    resolved = str(Path(raw_file).resolve())
+    candidate = Path(raw_file)
+    if os.environ.get("VERCEL") and not candidate.is_absolute():
+        candidate = Path(tempfile.gettempdir()) / candidate.name
+    resolved = str(candidate.resolve())
     with _CACHE_LOCK:
         store = _STORE_CACHE.get(resolved)
         if store is None:
@@ -446,6 +460,16 @@ class LocalSessionPostgresRepository:
     ) -> tuple[RunRecord, bool]:
         start_utc = ensure_utc(start_ts)
         end_utc = ensure_utc(end_ts)
+        validated_run_type = next(
+            (rt for rt in _VALID_RUN_TYPES if rt == run_type),
+            None,
+        )
+        if validated_run_type is None:
+            raise AdquantError(
+                ErrorCode.INVALID_INPUT,
+                f"Invalid run_type '{run_type}'",
+                details={"run_type": run_type},
+            )
         with self._store._lock:
             if idempotency_key is not None:
                 for existing in self._store.runs.values():
@@ -480,7 +504,7 @@ class LocalSessionPostgresRepository:
             rec = RunRecord(
                 run_id=run_id,
                 parent_run_id=parent_run_id,
-                run_type=run_type,
+                run_type=validated_run_type,
                 status="running",
                 policy_version=policy_version,
                 snapshot_id=snapshot_id,
