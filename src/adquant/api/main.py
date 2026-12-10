@@ -30,9 +30,10 @@ from adquant.agent.schema_mapper import propose_column_mapping
 from adquant.api.ingest_helpers import (
     extract_tabular_request_inputs as _extract_tabular_request_inputs,
 )
+from adquant.bidding.calibration import evaluate_cvr_calibration
 from adquant.bidding.dry_run import compare_existing_dry_runs, run_dry_run
 from adquant.bidding.engine import BiddingRunRequest, BiddingRunResult, run_bidding
-from adquant.bidding.models import DryRunDiffReport, DryRunRequest
+from adquant.bidding.models import CalibrationReport, DryRunDiffReport, DryRunRequest
 from adquant.config import Settings, get_settings
 from adquant.db.clickhouse import ClickHouseRepository
 from adquant.db.local_session import resolve_pg_ch
@@ -395,6 +396,35 @@ def create_app(
             threshold_sigma=threshold_sigma,
             snapshot_id=snapshot_id,
             access_context=ctx,
+            settings=cfg,
+            pg_repo=pg,
+            ch_repo=ch,
+        )
+
+    @fastapi_app.get("/v1/metrics/calibration", response_model=CalibrationReport)
+    async def get_cvr_calibration_endpoint(
+        snapshot_id: Annotated[
+            str | None, Query(description="Optional sealed snapshot UUID.")
+        ] = None,
+        split_ratio: Annotated[
+            float,
+            Query(ge=0.1, le=0.9, description="Chronological train split ratio (default 0.7)."),
+        ] = 0.7,
+        thin_click_threshold: Annotated[
+            int,
+            Query(ge=1, description="Training-click cutoff for thin-data stratum (default 10)."),
+        ] = 10,
+        _ctx: Annotated[AccessContext, Depends(get_access_context)] = ...,  # type: ignore[assignment]
+    ) -> CalibrationReport:
+        snap_uuid = (
+            validate_uuid(snapshot_id, field_name="snapshot_id")
+            if snapshot_id is not None
+            else None
+        )
+        return await evaluate_cvr_calibration(
+            snapshot_id=snap_uuid,
+            split_ratio=split_ratio,
+            thin_click_threshold=thin_click_threshold,
             settings=cfg,
             pg_repo=pg,
             ch_repo=ch,

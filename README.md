@@ -113,6 +113,28 @@ The MCP server (`uv run adquant mcp --transport stdio|http`) exposes **4 read-on
 | `explain_bid_change` | Exact posterior inputs + stage-by-stage guardrail trace | Refuses multi-campaign matches with `409 AMBIGUOUS_ATTRIBUTION` |
 | `detect_spend_anomalies` | Positive z-score spikes against 14-day same-hour baselines | Marks matched decision reasons as audit context, not causation |
 | `compare_policy_dry_run` | Compares two completed, aligned `dry_run_policy` runs | Enforces `projection_status: "unavailable"` (no fabricated elasticity) |
+| `evaluate_cvr_calibration` | Chronological 70/30 out-of-sample CVR holdout evaluation vs. naive `orders / clicks` | Strict `[T_start, T_split)` vs `[T_split, T_end)` split; zero future leakage |
+
+---
+
+## Out-of-Sample CVR Holdout Calibration (Phase 14)
+
+While policy dry-run replays remain strictly observational (`projection_status="unavailable"` — no fabricated click elasticity), conversion-rate probability estimates are directly verifiable out of sample via chronological holdout splits (`[T_start, T_split)` estimation vs. `[T_split, T_end)` unseen holdout, leave-one-out empirical priors, zero future leakage).
+
+Measured on the deterministic `demo` snapshot (`seed=42`, `70/30` split, `1,519` evaluated entities, `919` thin-data `< 10` training clicks, `621,044` holdout clicks):
+
+| Model | All Brier | All Log-Loss | All ECE | Thin Brier (`< 10` clicks) | Thin Log-Loss (`< 10` clicks) | Thin Error Reduction vs. Naive |
+|---|---:|---:|---:|---:|---:|---|
+| Naive Empirical (`orders / clicks`) | `0.00029` | `0.28631` | `0.00138` | `0.06350` | `0.95882` | baseline |
+| Global Pooled Prior (dataset mean) | `0.00207` | `0.29591` | `0.03612` | `0.04219` | `0.28999` | `-33.55%` Brier / `-69.76%` Log-Loss |
+| **Hierarchical Bayes v1 (`M=20`)** | **`0.00022`** | **`0.28441`** | **`0.00157`** | **`0.04065`** | **`0.28033`** | **`-35.98%` Brier / `-70.76%` Log-Loss** |
+| **Hierarchical Bayes v2 (`M=40`)** | **`0.00022`** | **`0.28440`** | **`0.00148`** | **`0.04043`** | **`0.27895`** | **`-36.32%` Brier / `-70.91%` Log-Loss** |
+
+Reproduce on any sealed snapshot (including uploaded seller `.csv`/`.xlsx` reports):
+
+```bash
+uv run adquant calibrate --snapshot demo-v1 --split-ratio 0.7
+```
 
 ---
 
@@ -156,6 +178,9 @@ Two-tier reproducible benchmarks (see [`BENCHMARKS.md`](BENCHMARKS.md)). Tier A 
 - **Phase 13 — Two-Choice Column Mapping (Manual vs. LLM-Based Semantic Mapper) & Local Session Storage**
   - `src/adquant/agent/schema_mapper.py` & `POST /v1/ingest/inspect`: On file upload, users choose between **Manual Column Mapping** (`X-Mapping-Mode: manual`, zero LLM calls) or **LLM-Based Semantic Mapping** (agent & tools infer canonical fields from headers + 3 sample rows with confidence scores, rationales, and invariant checks) before confirming and running.
   - `src/adquant/db/local_session.py`: Automatic zero-Docker local session storage fallback when PostgreSQL/ClickHouse are offline.
+- **Phase 14 — Out-of-Sample CVR Holdout & Baseline Calibration**
+  - `src/adquant/bidding/calibration.py`: Deterministic chronological split (`[T_start, T_split)` train vs. `[T_split, T_end)` unseen holdout) comparing Naive Empirical (`orders / clicks`), Global Pooled Prior, and Hierarchical Empirical-Bayes (`M=20` and `M=40`) using click-weighted Brier Score, Log-Loss, MAE, RMSE, ECE, and reliability bins across All, Thin-Data (`< 10` clicks), and High-Volume strata.
+  - Exposed via `uv run adquant calibrate`, `GET /v1/metrics/calibration`, read-only MCP tool `evaluate_cvr_calibration` (Ask Clara), and the **Calibration & Holdout Proof** card in the Web UI.
 
 ---
 
@@ -163,8 +188,8 @@ Two-tier reproducible benchmarks (see [`BENCHMARKS.md`](BENCHMARKS.md)). Tier A 
 
 ```bash
 uv run ruff check .          # 0 lint errors
-uv run mypy --strict src/   # 0 strict type errors across 44 source files
-uv run pytest -v            # 132 passed offline (+ 5 live-DB tests gated on ADQUANT_RUN_DB_TESTS=1)
+uv run mypy --strict src/   # 0 strict type errors across 48 source files
+uv run pytest -v            # 137 unit/eval tests + 12 live PostgreSQL/ClickHouse CI integration tests
 ```
 
 - **Multi-Format Ingestion & Parity (`tests/unit/test_phase11_ingest.py`):** Parameterized UTF-8 BOM `.csv` vs `.xlsx` identical `SnapshotSealSummary` checksums, single-file Search Term Report upload with Quick Economics Defaults, legacy `.xls` rejection, `.csv` vs `.xlsx` Seller Central bulksheet USD precision, and remote `AccessContext` filtering.

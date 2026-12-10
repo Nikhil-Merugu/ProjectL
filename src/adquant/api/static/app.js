@@ -127,6 +127,7 @@
         selectedDecision: null,
         reasonFilter: '',
         termFilter: '',
+        calibrationReport: null,
         profitabilityResult: null,
         anomalyResult: null,
 
@@ -596,9 +597,31 @@
           }
         },
 
+        async loadCalibration() {
+          if (!this.snapshotId) return;
+          this.busy = true;
+          this.statusError = false;
+          try {
+            const q = new URLSearchParams({ snapshot_id: this.snapshotId, split_ratio: '0.7' });
+            const res = await fetch(`/v1/metrics/calibration?${q.toString()}`);
+            if (!res.ok) {
+              const err = await res.json().catch(() => ({}));
+              throw new Error(err?.error?.message || `Calibration failed (HTTP ${res.status})`);
+            }
+            this.calibrationReport = await res.json();
+          } catch (e) {
+            this.statusError = true;
+            this.statusBanner = e.message;
+          } finally {
+            this.busy = false;
+          }
+        },
+
         async sendStarter(kind) {
           let extra = {};
-          if (kind === 'explain_top_cut') {
+          if (kind === 'calibration') {
+            this.agentPrompt = 'Prove your CVR estimates actually beat raw orders/clicks on out-of-sample holdout data';
+          } else if (kind === 'explain_top_cut') {
             this.agentPrompt = 'Explain the top bid change and guardrail stage trace';
             const row = this.decisions?.[0];
             if (row) {

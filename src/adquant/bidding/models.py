@@ -351,3 +351,81 @@ class DryRunDiffReport(BaseModel):
     def compute_canonical_digest(cls, payload: dict[str, Any]) -> str:
         raw = canonical_json_digest(payload)
         return hashlib.sha256(raw.encode()).hexdigest()
+
+
+class CalibrationBin(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    bin_index: int = Field(ge=0)
+    lower_bound: float = Field(ge=0.0, le=1.0)
+    upper_bound: float = Field(ge=0.0, le=1.0)
+    entity_count: int = Field(ge=0)
+    total_holdout_clicks: int = Field(ge=0)
+    mean_predicted_cvr: float = Field(ge=0.0, le=1.0)
+    mean_realized_cvr: float = Field(ge=0.0, le=1.0)
+    abs_calibration_gap: float = Field(ge=0.0, le=1.0)
+
+
+class StratumCalibrationMetrics(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    stratum: Literal["all", "thin_data", "high_volume"]
+    entity_count: int = Field(ge=0)
+    total_holdout_clicks: int = Field(ge=0)
+    total_holdout_orders: int = Field(ge=0)
+    brier_score: float = Field(ge=0.0)
+    log_loss: float = Field(ge=0.0)
+    mae: float = Field(ge=0.0)
+    rmse: float = Field(ge=0.0)
+    ece: float = Field(ge=0.0)
+    mean_predicted_cvr: float = Field(ge=0.0, le=1.0)
+    mean_realized_cvr: float = Field(ge=0.0, le=1.0)
+    reliability_bins: list[CalibrationBin] = Field(default_factory=list)
+
+
+class ModelCalibrationSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    model_name: Literal[
+        "naive_empirical",
+        "global_pooled",
+        "hierarchical_bayes_v1",
+        "hierarchical_bayes_v2",
+    ]
+    display_label: str
+    prior_strength: float | None = None
+    all_entities: StratumCalibrationMetrics
+    thin_data: StratumCalibrationMetrics
+    high_volume: StratumCalibrationMetrics
+
+
+class RelativeImprovementSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    model_name: str
+    baseline_name: str = "naive_empirical"
+    all_brier_reduction_pct: float
+    all_log_loss_reduction_pct: float
+    thin_brier_reduction_pct: float
+    thin_log_loss_reduction_pct: float
+    thin_entity_win_rate_pct: float
+
+
+class CalibrationReport(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    snapshot_id: UUID
+    profile: str
+    split_ratio: float = Field(ge=0.1, le=0.9)
+    thin_click_threshold: int = Field(default=10, ge=1)
+    train_start_ts: datetime
+    split_ts: datetime
+    holdout_end_ts: datetime
+    evaluated_entity_count: int = Field(ge=0)
+    thin_entity_count: int = Field(ge=0)
+    high_volume_entity_count: int = Field(ge=0)
+    total_holdout_clicks: int = Field(ge=0)
+    total_holdout_orders: int = Field(ge=0)
+    models: list[ModelCalibrationSummary]
+    improvements_vs_naive: list[RelativeImprovementSummary]
+

@@ -667,8 +667,82 @@
               <h2 class="text-lg font-semibold text-slate-900">Policy Replay &amp; Diff (v1 vs v2)</h2>
               <p class="text-xs text-slate-500">Observational replay over frozen snapshots. Counterfactual projection remains unavailable.</p>
             </div>
-            <button @click="runComparison()" :disabled="busy || !snapshotId" class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-sm font-medium text-white shadow-sm transition">Run v1 vs v2 Replay</button>
+            <div class="flex flex-wrap items-center gap-2">
+              <button @click="loadCalibration()" :disabled="busy || !snapshotId" class="px-4 py-2 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-40 text-sm font-medium text-emerald-800 shadow-sm transition">Run CVR Holdout Calibration</button>
+              <button @click="runComparison()" :disabled="busy || !snapshotId" class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-sm font-medium text-white shadow-sm transition">Run v1 vs v2 Replay</button>
+            </div>
           </div>
+          <!-- Calibration & Holdout Proof Card -->
+          <template x-if="calibrationReport">
+            <div class="rounded-2xl border border-emerald-200 bg-white p-5 space-y-4 shadow-sm">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 class="text-sm font-semibold text-slate-900">Calibration &amp; Holdout Proof (70/30 Chronological Split)</h3>
+                  <p class="text-xs text-slate-500">Out-of-sample CVR accuracy vs. Naive Empirical (orders / clicks) — zero future leakage.</p>
+                </div>
+                <span class="px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 font-mono text-[11px] font-semibold text-emerald-800"
+                      x-text="calibrationReport.evaluated_entity_count + ' entities · ' + calibrationReport.thin_entity_count + ' thin-data (<' + calibrationReport.thin_click_threshold + ' clicks)'"></span>
+              </div>
+              <div class="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+                <template x-for="imp in (calibrationReport.improvements_vs_naive || []).filter(i => i.model_name.startsWith('hierarchical_bayes'))" :key="'imp-' + imp.model_name">
+                  <div class="rounded-xl bg-emerald-50/70 border border-emerald-200 p-3">
+                    <div class="text-emerald-900 font-semibold" x-text="imp.model_name === 'hierarchical_bayes_v1' ? 'Bayes v1 (M=20) Thin Brier' : 'Bayes v2 (M=40) Thin Brier'"></div>
+                    <div class="text-lg font-mono font-bold text-emerald-700 mt-0.5" x-text="(imp.thin_brier_reduction_pct >= 0 ? '-' : '+') + Math.abs(imp.thin_brier_reduction_pct).toFixed(1) + '%'"></div>
+                    <div class="text-[11px] text-emerald-800 font-mono" x-text="'Log-Loss: -' + imp.thin_log_loss_reduction_pct.toFixed(1) + '%'"></div>
+                  </div>
+                </template>
+                <div class="rounded-xl bg-slate-50 border border-slate-200 p-3">
+                  <div class="text-slate-500">Holdout Clicks</div>
+                  <div class="text-lg font-mono font-bold text-slate-900 mt-0.5" x-text="(calibrationReport.total_holdout_clicks || 0).toLocaleString()"></div>
+                  <div class="text-[11px] text-slate-500 font-mono" x-text="(calibrationReport.total_holdout_orders || 0).toLocaleString() + ' orders'"></div>
+                </div>
+                <div class="rounded-xl bg-slate-50 border border-slate-200 p-3">
+                  <div class="text-slate-500">Split Cutoff (UTC)</div>
+                  <div class="text-xs font-mono font-semibold text-slate-800 mt-1" x-text="(calibrationReport.split_ts || '').slice(0, 16)"></div>
+                </div>
+              </div>
+              <div class="overflow-x-auto border border-slate-200 rounded-xl">
+                <table class="w-full text-xs">
+                  <thead class="bg-slate-50 text-slate-500 border-b border-slate-200">
+                    <tr>
+                      <th class="px-3 py-2 text-left">Model</th>
+                      <th class="px-3 py-2 text-right">All Brier</th>
+                      <th class="px-3 py-2 text-right">All Log-Loss</th>
+                      <th class="px-3 py-2 text-right">All ECE</th>
+                      <th class="px-3 py-2 text-right">Thin Brier</th>
+                      <th class="px-3 py-2 text-right">Thin Log-Loss</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-slate-100">
+                    <template x-for="m in (calibrationReport.models || [])" :key="m.model_name">
+                      <tr :class="m.model_name.startsWith('hierarchical_bayes') ? 'bg-emerald-50/30 font-medium' : ''">
+                        <td class="px-3 py-2 text-slate-900" x-text="m.display_label"></td>
+                        <td class="px-3 py-2 text-right font-mono" x-text="Number(m.all_entities.brier_score).toFixed(5)"></td>
+                        <td class="px-3 py-2 text-right font-mono" x-text="Number(m.all_entities.log_loss).toFixed(5)"></td>
+                        <td class="px-3 py-2 text-right font-mono" x-text="Number(m.all_entities.ece).toFixed(5)"></td>
+                        <td class="px-3 py-2 text-right font-mono font-semibold" x-text="Number(m.thin_data.brier_score).toFixed(5)"></td>
+                        <td class="px-3 py-2 text-right font-mono font-semibold" x-text="Number(m.thin_data.log_loss).toFixed(5)"></td>
+                      </tr>
+                    </template>
+                  </tbody>
+                </table>
+              </div>
+              <template x-if="(calibrationReport.models || []).find(m => m.model_name === 'hierarchical_bayes_v1')?.all_entities?.reliability_bins?.length">
+                <div class="space-y-1.5">
+                  <div class="text-xs font-semibold text-slate-700">Reliability Bins — Hierarchical Bayes v1 (Predicted vs. Realized Holdout CVR)</div>
+                  <div class="grid grid-cols-2 sm:grid-cols-5 gap-2 text-[11px] font-mono">
+                    <template x-for="b in (calibrationReport.models || []).find(m => m.model_name === 'hierarchical_bayes_v1').all_entities.reliability_bins" :key="'bin-' + b.bin_index">
+                      <div class="rounded-lg border border-slate-200 bg-slate-50 p-2">
+                        <div class="text-slate-500" x-text="'Bin ' + (b.bin_index + 1) + ' (' + b.entity_count + ')'"></div>
+                        <div class="text-indigo-700" x-text="'Pred: ' + (b.mean_predicted_cvr * 100).toFixed(1) + '%'"></div>
+                        <div class="text-emerald-700" x-text="'Real: ' + (b.mean_realized_cvr * 100).toFixed(1) + '%'"></div>
+                      </div>
+                    </template>
+                  </div>
+                </div>
+              </template>
+            </div>
+          </template>
           <template x-if="diffReport">
             <div class="rounded-2xl border border-slate-200 bg-white p-5 space-y-5 shadow-sm">
               <div class="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
@@ -853,6 +927,7 @@
           </div>
 
           <div class="flex flex-wrap items-center gap-1.5">
+            <button @click="sendStarter('calibration')" class="px-2.5 py-1 rounded-full bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 font-medium transition">Prove CVR beats orders/clicks</button>
             <button @click="sendStarter('anomalies')" class="px-2.5 py-1 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium transition">Why did spend spike?</button>
             <button @click="sendStarter('explain_top_cut')" class="px-2.5 py-1 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium transition">Explain largest bid cut</button>
             <button @click="sendStarter('ambiguous')" class="px-2.5 py-1 rounded-full bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 font-medium transition">Test ambiguity refusal</button>

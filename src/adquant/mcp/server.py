@@ -18,6 +18,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
+from adquant.bidding.calibration import evaluate_cvr_calibration
 from adquant.bidding.dry_run import compare_existing_dry_runs
 from adquant.config import Settings, get_settings
 from adquant.db.clickhouse import ClickHouseRepository
@@ -218,6 +219,32 @@ def create_mcp_server(
             res = await compare_existing_dry_runs(
                 b_uuid,
                 c_uuid,
+                settings=cfg,
+                pg_repo=pg_repo,
+                ch_repo=ch_repo,
+            )
+            return res.model_dump(mode="json")
+        except Exception as exc:
+            _raise_structured_tool_error(exc)
+            raise AssertionError("unreachable") from exc
+
+    @mcp.tool(name="evaluate_cvr_calibration")
+    async def tool_evaluate_cvr_calibration(
+        snapshot_id: str | None = None,
+        split_ratio: float = 0.7,
+        thin_click_threshold: int = 10,
+    ) -> dict[str, Any]:
+        """Run chronological out-of-sample CVR holdout evaluation vs. naive orders/clicks."""
+        try:
+            snap_uuid = (
+                validate_uuid(snapshot_id, field_name="snapshot_id")
+                if snapshot_id is not None and snapshot_id.strip()
+                else None
+            )
+            res = await evaluate_cvr_calibration(
+                snapshot_id=snap_uuid,
+                split_ratio=split_ratio,
+                thin_click_threshold=thin_click_threshold,
                 settings=cfg,
                 pg_repo=pg_repo,
                 ch_repo=ch_repo,

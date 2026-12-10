@@ -309,6 +309,48 @@ def _format_tool_error(trace: ToolInvocationTrace) -> tuple[str, str | None, str
     return text, code, text
 
 
+def _format_calibration_summary(payload: dict[str, Any]) -> str:
+    models = payload.get("models") or []
+    imps = payload.get("improvements_vs_naive") or []
+    by_name = {m.get("model_name"): m for m in models}
+    naive = by_name.get("naive_empirical", {})
+    hb1 = by_name.get("hierarchical_bayes_v1", {})
+    hb2 = by_name.get("hierarchical_bayes_v2", {})
+
+    n_thin = naive.get("thin_data", {})
+    v1_thin = hb1.get("thin_data", {})
+    v2_thin = hb2.get("thin_data", {})
+    v1_all = hb1.get("all_entities", {})
+    n_all = naive.get("all_entities", {})
+
+    imp_by_name = {i.get("model_name"): i for i in imps}
+    v1_imp = imp_by_name.get("hierarchical_bayes_v1", {})
+    v2_imp = imp_by_name.get("hierarchical_bayes_v2", {})
+
+    lines = [
+        f"Out-of-Sample CVR Holdout Calibration (snapshot={payload.get('snapshot_id')}, "
+        f"split={payload.get('split_ratio')}, "
+        f"evaluated_entities={payload.get('evaluated_entity_count')}, "
+        f"thin_entities={payload.get('thin_entity_count')}, "
+        f"holdout_clicks={payload.get('total_holdout_clicks')}):",
+        f"- Naive Empirical (orders/clicks): Thin Brier={n_thin.get('brier_score', 0.0):.6f}, "
+        f"Thin Log-Loss={n_thin.get('log_loss', 0.0):.6f}, "
+        f"All Brier={n_all.get('brier_score', 0.0):.6f}, "
+        f"All Log-Loss={n_all.get('log_loss', 0.0):.6f}.",
+        f"- Hierarchical Bayes v1 (M=20): Thin Brier={v1_thin.get('brier_score', 0.0):.6f} "
+        f"(reduction {v1_imp.get('thin_brier_reduction_pct', 0.0)}% vs. naive), "
+        f"Thin Log-Loss={v1_thin.get('log_loss', 0.0):.6f} "
+        f"(reduction {v1_imp.get('thin_log_loss_reduction_pct', 0.0)}% vs. naive), "
+        f"All Brier={v1_all.get('brier_score', 0.0):.6f}, "
+        f"All ECE={v1_all.get('ece', 0.0):.6f}.",
+        f"- Hierarchical Bayes v2 (M=40): Thin Brier={v2_thin.get('brier_score', 0.0):.6f} "
+        f"(reduction {v2_imp.get('thin_brier_reduction_pct', 0.0)}% vs. naive), "
+        f"Thin Log-Loss={v2_thin.get('log_loss', 0.0):.6f} "
+        f"(reduction {v2_imp.get('thin_log_loss_reduction_pct', 0.0)}% vs. naive).",
+    ]
+    return "\n".join(lines)
+
+
 def _format_traces_section_list(traces: list[ToolInvocationTrace]) -> str:
     sections: list[str] = []
     for tr in traces:
@@ -323,6 +365,8 @@ def _format_traces_section_list(traces: list[ToolInvocationTrace]) -> str:
             sections.append(_format_anomaly_summary(tr.raw_payload))
         elif tr.tool_name == "compare_policy_dry_run":
             sections.append(_format_comparison_summary(tr.raw_payload))
+        elif tr.tool_name == "evaluate_cvr_calibration":
+            sections.append(_format_calibration_summary(tr.raw_payload))
     return "\n\n".join(sections)
 
 
@@ -548,6 +592,23 @@ async def _run_deterministic_planner(
             "predicted profit",
         )
     )
+    asks_calibration = any(
+        kw in q_low
+        for kw in (
+            "calibrat",
+            "holdout",
+            "brier",
+            "log-loss",
+            "log loss",
+            "orders/clicks",
+            "orders / clicks",
+            "beat raw",
+            "cvr accuracy",
+            "reliability bin",
+            "out-of-sample",
+            "out of sample",
+        )
+    )
     asks_anomaly = any(
         kw in q_low for kw in ("anomaly", "anomalies", "spike", "z-score", "z score")
     )
@@ -571,8 +632,28 @@ async def _run_deterministic_planner(
     def _next_step() -> int:
         return len(traces)
 
+    # 0. Out-of-sample CVR calibration & holdout evaluation
+    if asks_calibration:
+        cal_tr = await _call_mcp_tool(
+            client,
+            _next_step(),
+            "evaluate_cvr_calibration",
+            {
+                "snapshot_id": ctx["snapshot_id"],
+                "split_ratio": 0.7,
+                "thin_click_threshold": 10,
+            },
+        )
+        traces.append(cal_tr)
+        if cal_tr.status == "error":
+            err_txt, error_code, lim = _format_tool_error(cal_tr)
+            sections.append(err_txt)
+            limitations.append(lim)
+        else:
+            sections.append(_format_calibration_summary(cal_tr.raw_payload))
+
     # 1. Anomaly + multi-step root-cause chain (detect -> explain / compare)
-    if asks_anomaly:
+    elif asks_anomaly:
         if ctx["campaign_id"] is None:
             msg = (
                 "Cannot investigate spend anomalies without an explicit campaign_id. "

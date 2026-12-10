@@ -712,6 +712,96 @@ def ask(
             typer.echo(f"{tr.step_index} | {tr.tool_name} | {tr.status} | {tr.duration_ms:.2f}")
 
 
+@app.command("calibrate")
+def calibrate_command(
+    snapshot: Annotated[
+        str | None,
+        typer.Option(
+            "--snapshot",
+            help="Sealed snapshot UUID (or omit / 'demo-v1' for latest sealed snapshot).",
+        ),
+    ] = None,
+    split_ratio: Annotated[
+        float,
+        typer.Option("--split-ratio", help="Chronological train split ratio (default 0.7)."),
+    ] = 0.7,
+    thin_threshold: Annotated[
+        int,
+        typer.Option("--thin-threshold", help="Thin-data training click cutoff (default 10)."),
+    ] = 10,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit structured JSON report instead of summary table."),
+    ] = False,
+) -> None:
+    """Evaluate out-of-sample CVR calibration vs. naive orders/clicks baseline."""
+    from adquant.bidding.calibration import evaluate_cvr_calibration
+
+    settings = get_settings()
+    snap_uuid: UUID | None = None
+    if snapshot is not None and snapshot.strip():
+        try:
+            snap_uuid = UUID(snapshot.strip())
+        except ValueError:
+            snap_uuid = None
+
+    try:
+        report = run_async(
+            evaluate_cvr_calibration(
+                snapshot_id=snap_uuid,
+                split_ratio=split_ratio,
+                thin_click_threshold=thin_threshold,
+                settings=settings,
+            )
+        )
+    except AdquantError as exc:
+        typer.echo(f"Error [{exc.code.value}]: {exc.message}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if as_json:
+        typer.echo(json.dumps(report.model_dump(mode="json"), indent=2, sort_keys=True))
+        return
+
+    typer.echo(
+        f"Out-of-Sample CVR Holdout Calibration | snapshot={report.snapshot_id} "
+        f"({report.profile}) | split={report.split_ratio:.0%}"
+    )
+    typer.echo(
+        f"Train: [{report.train_start_ts.isoformat()}, {report.split_ts.isoformat()}) | "
+        f"Holdout: [{report.split_ts.isoformat()}, {report.holdout_end_ts.isoformat()})"
+    )
+    typer.echo(
+        f"Evaluated Entities: {report.evaluated_entity_count} "
+        f"(Thin <{report.thin_click_threshold} clicks: {report.thin_entity_count}, "
+        f"High-Volume: {report.high_volume_entity_count}) | "
+        f"Holdout Clicks: {report.total_holdout_clicks:,}"
+    )
+    typer.echo(
+        "\nModel                               | All Brier | All LogLoss | All ECE  | "
+        "Thin Brier | Thin LogLoss | Thin ECE"
+    )
+    typer.echo(
+        "------------------------------------+-----------+-------------+----------+"
+        "------------+--------------+---------"
+    )
+    for m in report.models:
+        a = m.all_entities
+        t = m.thin_data
+        typer.echo(
+            f"{m.display_label:<35} | {a.brier_score:>9.6f} | {a.log_loss:>11.6f} | "
+            f"{a.ece:>8.6f} | {t.brier_score:>10.6f} | {t.log_loss:>12.6f} | {t.ece:>8.6f}"
+        )
+    typer.echo("\nRelative Error Reduction vs. Naive Empirical (orders / clicks):")
+    for imp in report.improvements_vs_naive:
+        typer.echo(
+            f"  - {imp.model_name}: Thin Brier {imp.thin_brier_reduction_pct:+.2f}%, "
+            f"Thin Log-Loss {imp.thin_log_loss_reduction_pct:+.2f}%, "
+            f"Thin Win-Rate {imp.thin_entity_win_rate_pct:.1f}% | "
+            f"All Brier {imp.all_brier_reduction_pct:+.2f}%, "
+            f"All Log-Loss {imp.all_log_loss_reduction_pct:+.2f}%"
+        )
+
+
 @app.command()
 def mcp(
     transport: Literal["stdio", "http"] = typer.Option(
