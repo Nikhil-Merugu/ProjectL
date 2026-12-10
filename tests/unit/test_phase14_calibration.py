@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -287,9 +288,13 @@ async def test_calibration_rest_mcp_agent_and_cli_interfaces(tmp_path: Path) -> 
         assert res.data == direct.model_dump(mode="json")
 
     # 4. CLI calibrate --help
-    cli_res = runner.invoke(cli_app, ["calibrate", "--help"])
+    # Force plain output: CI captures Rich/ANSI color codes that split option names.
+    cli_res = runner.invoke(
+        cli_app, ["calibrate", "--help"], env={"NO_COLOR": "1", "TERM": "dumb"}
+    )
     assert cli_res.exit_code == 0
-    assert "--split-ratio" in cli_res.stdout
+    plain_help = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", cli_res.stdout)
+    assert "--split-ratio" in plain_help
 
 
 def test_split_timestamp_validation() -> None:
