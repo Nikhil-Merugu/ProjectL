@@ -345,9 +345,12 @@ async def run_dry_run(
             feature_load_ms = (time.perf_counter() - t_load_start) * 1000.0
 
             # Initialize independent recursive previous-bid trajectories from initial_bid_cents
+            # and fixed pre-breaker reference bids so sustained budget pacing does not compound.
             t_compute_start = time.perf_counter()
             baseline_prev_bids = stepper.initial_bid_cents.copy()
             candidate_prev_bids = stepper.initial_bid_cents.copy()
+            baseline_ref_bids = stepper.initial_bid_cents.copy()
+            candidate_ref_bids = stepper.initial_bid_cents.copy()
 
             baseline_rows: list[BidDecisionRow] = []
             candidate_rows: list[BidDecisionRow] = []
@@ -361,8 +364,12 @@ async def run_dry_run(
 
             for step_idx in range(stepper.total_eval_hours):
                 hour_state = stepper.step_hour(step_idx)
-                b_batch = stepper.make_batch(hour_state, baseline_prev_bids)
-                c_batch = stepper.make_batch(hour_state, candidate_prev_bids)
+                b_batch = stepper.make_batch(
+                    hour_state, baseline_prev_bids, reference_bid_cents=baseline_ref_bids
+                )
+                c_batch = stepper.make_batch(
+                    hour_state, candidate_prev_bids, reference_bid_cents=candidate_ref_bids
+                )
 
                 b_rng = derive_policy_hourly_rng(
                     request.random_seed,
@@ -432,6 +439,18 @@ async def run_dry_run(
                     c_eval.is_actionable,
                     c_eval.final_bids_cents.astype(np.float64),
                     candidate_prev_bids,
+                )
+                b_budget_active = b_eval.stage_traces[1].affected_mask
+                c_budget_active = c_eval.stage_traces[1].affected_mask
+                baseline_ref_bids = np.where(
+                    b_eval.is_actionable & (~b_budget_active),
+                    b_eval.final_bids_cents.astype(np.float64),
+                    baseline_ref_bids,
+                )
+                candidate_ref_bids = np.where(
+                    c_eval.is_actionable & (~c_budget_active),
+                    c_eval.final_bids_cents.astype(np.float64),
+                    candidate_ref_bids,
                 )
 
                 baseline_rows.extend(

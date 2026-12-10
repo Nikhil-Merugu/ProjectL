@@ -145,6 +145,7 @@ def evaluate_policy(
         gr = apply_guardrails(
             raw_bid_cents=raw_bid_cents[actionable_idx],
             previous_bid_cents=features.previous_bid_cents[actionable_idx],
+            reference_bid_cents=features.reference_bid_cents[actionable_idx],
             inventory_units=features.inventory_units[actionable_idx],
             avg_daily_sales=features.avg_daily_sales[actionable_idx],
             spend_today_cents=features.spend_today_cents[actionable_idx],

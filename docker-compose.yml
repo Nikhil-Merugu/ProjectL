@@ -84,8 +84,9 @@ services:
       ADQUANT_API_HOST: "0.0.0.0"
       ADQUANT_API_PORT: "8003"
       ADQUANT_REMOTE_AUTH_TOKEN: ${ADQUANT_REMOTE_AUTH_TOKEN:-}
+      ADQUANT_DEMO_SYNTHETIC_ONLY: ${ADQUANT_DEMO_SYNTHETIC_ONLY:-false}
     ports:
-      - "127.0.0.1:${ADQUAOT_APIP33RT:-8003}:8003"
+      - "127.0.0.1:${ADQUANT_API_PORT:-8003}:8003"
     depends_on:
       migrate:
         condition: service_completed_successfully

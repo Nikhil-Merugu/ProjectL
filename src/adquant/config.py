@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     )
 
     mode: Literal["local", "remote"] = "local"
+    demo_synthetic_only: bool = False
     storage_backend: Literal["auto", "database", "session"] = "auto"
     session_file: str | None = Field(default=".adquant_local_session.json")
     default_seed: int = Field(default=42, ge=0)

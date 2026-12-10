@@ -111,7 +111,12 @@ def estimate_cvr(
     pricing_mode: Literal["posterior_mean", "thompson_sampling"] = "posterior_mean",
     rng: np.random.Generator | None = None,
 ) -> EstimatorResult:
-    """Pure vectorized Beta-Binomial hierarchical CVR estimator."""
+    """Pure vectorized Beta-Binomial hierarchical CVR estimator.
+
+    ``cluster_*``, ``sku_*``, and ``dataset_*`` are peer (leave-one-out) counts excluding
+    the entity's own ``clicks`` and ``orders`` so each term's observations are never
+    double-counted across the empirical prior and the posterior update.
+    """
     if not math.isfinite(prior_strength) or prior_strength <= 0.0:
         raise AdquantError(
             ErrorCode.INVALID_INPUT,

@@ -17,6 +17,7 @@ from uuid import UUID, uuid4
 
 import httpx
 import numpy as np
+from benchmark_report import extract_tier_a_block, render_markdown
 
 from adquant.api.main import create_app
 from adquant.bidding.estimator import estimate_cvr
@@ -800,201 +801,6 @@ async def _measure_tier_b(
         await pg.close()
 
 
-def _extract_tier_a_block(existing_md: str) -> str | None:
-    start_marker = "## Tier A — Pure Vectorized Compute"
-    end_marker = "\n---\n\n## Tier B"
-    start = existing_md.find(start_marker)
-    end = existing_md.find(end_marker)
-    if start == -1 or end == -1 or end <= start:
-        return None
-    return existing_md[start:end].strip()
-
-
-def render_markdown(
-    results: list[WorkloadResult],
-    tier_b: TierBProbeResult,
-    *,
-    command_used: str,
-    existing_tier_a_block: str | None = None,
-) -> str:
-    now_utc = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    lines = [
-        "# adquant — Two-Tier Reproducible Benchmarks",
-        "",
-        f"Generated at: `{now_utc}`",
-        "",
-        "## Hardware & Environment",
-        "",
-        f"- **OS:** `{platform.platform()}`",
-        f"- **CPU:** `{platform.processor() or platform.machine()}` "
-        f"(`{os.cpu_count()}` logical cores)",
-        f"- **System RAM:** `{_get_total_ram_gb()}`",
-        f"- **Python:** `{platform.python_version()}`",
-        f"- **NumPy:** `{np.__version__}`",
-        "",
-        "---",
-        "",
-    ]
-
-    if existing_tier_a_block is not None and not results:
-        lines.append(existing_tier_a_block)
-    else:
-        lines.extend(
-            [
-                "## Tier A — Pure Vectorized Compute (In-Memory NumPy + Guardrail LUT)",
-                "",
-                "> **Scope:** CPU & memory compute throughput only "
-                "(2 warm-up runs discarded + 10 measured iterations). "
-                "Zero database network I/O is included in Tier A; "
-                "live database reads/writes are isolated in Tier B.",
-                "",
-                "| Tier | Profile | Entities | Hours | Decisions / Policy | Policies | "
-                "Warmup / Reps | Compute p50 (ms) | Compute p95 (ms) | Total p50 (ms) | "
-                "Total p95 (ms) | Total Max (ms) | Throughput (dec/s) | Peak RSS (MiB) |",
-                "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
-            ]
-        )
-        for r in results:
-            lines.append(
-                f"| `{r.tier}` | `{r.profile}` | {r.entities:,} | {r.hours:,} | "
-                f"{r.decisions_per_policy:,} | {r.policies_evaluated} | "
-                f"{r.warmup}+{r.repetitions} | "
-                f"{r.compute_p50_ms:,.2f} | {r.compute_p95_ms:,.2f} | "
-                f"{r.total_p50_ms:,.2f} | {r.total_p95_ms:,.2f} | {r.total_max_ms:,.2f} | "
-                f"{r.decisions_per_sec:,.1f} | {r.peak_rss_mb:,.2f} |"
-            )
-
-    asgi_p50 = (
-        f"{tier_b.asgi_health_p50_ms:.2f}" if tier_b.asgi_health_p50_ms is not None else "n/a"
-    )
-    asgi_p95 = (
-        f"{tier_b.asgi_health_p95_ms:.2f}" if tier_b.asgi_health_p95_ms is not None else "n/a"
-    )
-    asgi_rps = (
-        f"{tier_b.asgi_concurrent_rps:,.1f}"
-        if tier_b.asgi_concurrent_rps is not None
-        else "n/a"
-    )
-    lb_prof_p50 = (
-        f"{tier_b.loopback_prof_p50_ms:.2f}" if tier_b.loopback_prof_p50_ms is not None else "n/a"
-    )
-    lb_prof_p95 = (
-        f"{tier_b.loopback_prof_p95_ms:.2f}" if tier_b.loopback_prof_p95_ms is not None else "n/a"
-    )
-    lb_prof_rps = (
-        f"{tier_b.loopback_prof_rps:,.1f}" if tier_b.loopback_prof_rps is not None else "n/a"
-    )
-    lb_ask_p50 = (
-        f"{tier_b.loopback_ask_p50_ms:.2f}" if tier_b.loopback_ask_p50_ms is not None else "n/a"
-    )
-    lb_ask_p95 = (
-        f"{tier_b.loopback_ask_p95_ms:.2f}" if tier_b.loopback_ask_p95_ms is not None else "n/a"
-    )
-    lb_ask_rps = (
-        f"{tier_b.loopback_ask_rps:,.1f}" if tier_b.loopback_ask_rps is not None else "n/a"
-    )
-    lines.extend(
-        [
-            "",
-            "---",
-            "",
-            "## Tier B — Full Storage & API End-to-End",
-            "",
-            f"- **Database Status:** `{tier_b.status_label}`",
-            "",
-            "### Loopback ASGI API Concurrency "
-            "(10 Parallel `httpx` Async Workers, In-Memory Fixture — Zero DB Network I/O)",
-            "",
-            "| Endpoint (10 Concurrent Async Workers) | p50 (ms) | p95 (ms) | Throughput (req/s) |",
-            "|---|---:|---:|---:|",
-            f"| `GET /health/ready` | {asgi_p50} | {asgi_p95} | {asgi_rps} |",
-            f"| `GET /v1/metrics/profitability` | {lb_prof_p50} | {lb_prof_p95} | {lb_prof_rps} |",
-            f"| `POST /v1/agent/ask` | {lb_ask_p50} | {lb_ask_p95} | {lb_ask_rps} |",
-            "",
-            "### Live Storage & End-to-End Database Benchmarks",
-            "",
-        ]
-    )
-
-    if tier_b.live_db_available:
-        lines.extend(
-            [
-                "| Tier B Live-DB Measurement | p50 (ms) | p95 (ms) | Throughput |",
-                "|---|---:|---:|---:|",
-                f"| ClickHouse feature read + decode (50k entities) | "
-                f"{tier_b.ch_read_decode_p50_ms:.2f} | {tier_b.ch_read_decode_p95_ms:.2f} | — |",
-                f"| Policy compute (50k entities) | "
-                f"{tier_b.policy_compute_p50_ms:.2f} | {tier_b.policy_compute_p95_ms:.2f} | — |",
-                f"| ClickHouse `bid_decision_log` batch insert (50k rows) | "
-                f"{tier_b.ch_insert_p50_ms:.2f} | {tier_b.ch_insert_p95_ms:.2f} | "
-                f"{tier_b.ch_insert_rows_per_sec:,.1f} rows/s |",
-                f"| Synchronous `POST /v1/bidding/run` E2E (50k entities) | "
-                f"{tier_b.api_bidding_50k_p50_ms:.2f} | "
-                f"{tier_b.api_bidding_50k_p95_ms:.2f} | — |",
-                f"| Concurrent `GET /v1/metrics/profitability` (10 async workers, live CH) | "
-                f"{tier_b.api_concurrent_read_p50_ms:.2f} | "
-                f"{tier_b.api_concurrent_read_p95_ms:.2f} | "
-                f"{tier_b.api_concurrent_read_req_per_sec:,.1f} req/s |",
-                f"| Concurrent `POST /v1/agent/ask` (10 async workers, live CH) | "
-                f"{tier_b.api_concurrent_ask_p50_ms:.2f} | "
-                f"{tier_b.api_concurrent_ask_p95_ms:.2f} | "
-                f"{tier_b.api_concurrent_ask_req_per_sec:,.1f} req/s |",
-                "",
-            ]
-        )
-    else:
-        lines.extend(
-            [
-                "| Tier B Live-DB Metric | Status on This Host |",
-                "|---|---|",
-                "| ClickHouse feature read + decode (50k entities) | "
-                "`not_run_on_host` (`127.0.0.1:8123` not listening) |",
-                "| Policy compute inside E2E pipeline (50k entities) | "
-                "`not_run_on_host` (see Tier A for isolated compute p50/p95) |",
-                "| ClickHouse `bid_decision_log` batch insert (50k rows) | "
-                "`not_run_on_host` (`127.0.0.1:8123` not listening) |",
-                "| Synchronous `POST /v1/bidding/run` E2E (50k entities) | "
-                "`not_run_on_host` (`127.0.0.1:5432` / `8123` not listening) |",
-                "| Concurrent `GET /v1/metrics/profitability` + `POST /v1/agent/ask` (live DB) | "
-                "`not_run_on_host` (lock-isolation & parallel Decimal consistency verified in "
-                "`tests/integration/test_phase11_production_validation.py`) |",
-                "",
-                "Run live Tier B storage & API benchmarks once "
-                "PostgreSQL 16 + ClickHouse are running:",
-                "",
-                "```bash",
-                "docker compose up -d",
-                "uv run adquant migrate",
-                "uv run adquant seed --profile full --seed 42",
-                "uv run python scripts/benchmark.py --tier-b-only "
-                "--warmup 2 --repeats 10 --write-md BENCHMARKS.md",
-                "```",
-                "",
-            ]
-        )
-
-    lines.extend(
-        [
-            "## Honest Reporting Notes",
-            "",
-            "- **Strict Two-Tier Separation:** Tier A reports pure `float64` NumPy + lookup-table "
-            "policy compute throughput across full entity-hour workloads (`50,000` single-hour, "
-            "`1,440,000` decisions/policy 30d `demo`, `36,000,000` 30d `full`, `108,000,000` 90d "
-            "`full`). In-memory SHA-256 hashing is never conflated with ClickHouse network I/O.",
-            "- **Percentile Discipline:** All reported p50 (median), p95, and max timings discard "
-            "2 warm-up iterations and aggregate across 10 measured repetitions.",
-            "",
-            "## Reproduction Command",
-            "",
-            "```bash",
-            command_used,
-            "```",
-            "",
-        ]
-    )
-    return "\n".join(lines)
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run reproducible two-tier adquant benchmarks.")
     parser.add_argument(
@@ -1050,7 +856,7 @@ def main(argv: list[str] | None = None) -> int:
 
     existing_tier_a: str | None = None
     if args.tier_b_only and args.write_md is not None and args.write_md.exists():
-        existing_tier_a = _extract_tier_a_block(args.write_md.read_text(encoding="utf-8"))
+        existing_tier_a = extract_tier_a_block(args.write_md.read_text(encoding="utf-8"))
 
     results: list[WorkloadResult] = []
     if not args.tier_b_only:
@@ -1117,6 +923,9 @@ def main(argv: list[str] | None = None) -> int:
         results,
         tier_b,
         command_used=cmd,
+        total_ram_gb=_get_total_ram_gb(),
+        warmup=args.warmup,
+        repeats=args.repeats,
         existing_tier_a_block=existing_tier_a,
     )
     if args.write_md is not None:

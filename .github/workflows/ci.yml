@@ -33,3 +33,113 @@ jobs:
 
       - name: Run unit, MCP transport, scale, recovery & 34-case adversarial eval suite
         run: uv run pytest -v
+
+  integration-db-tests:
+    name: Live PostgreSQL 16 + ClickHouse 24.11 Integration Tests
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16.6-alpine
+        env:
+          POSTGRES_DB: adquant
+          POSTGRES_USER: adquant_migrate
+          POSTGRES_PASSWORD: adquant_migrate
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U adquant_migrate -d adquant"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+
+      clickhouse:
+        image: clickhouse/clickhouse-server:24.11-alpine
+        env:
+          CLICKHOUSE_DB: adquant
+          CLICKHOUSE_USER: adquant_ch_migrate
+          CLICKHOUSE_PASSWORD: adquant_ch_migrate
+          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+        ports:
+          - 8123:8123
+          - 9000:9000
+        options: >-
+          --health-cmd="wget --no-verbose --tries=1 --spider http://127.0.0.1:8123/ping || exit 1"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+
+    env:
+      ADQUANT_RUN_INTEGRATION_TESTS: "1"
+      ADQUANT_RUN_DB_TESTS: "1"
+      ADQUANT_STORAGE_BACKEND: database
+      ADQUANT_PG_DSN: postgresql://adquant_app:adquant_app@127.0.0.1:5432/adquant
+      ADQUANT_PG_MIGRATE_DSN: postgresql://adquant_migrate:adquant_migrate@127.0.0.1:5432/adquant
+      ADQUANT_CH_HOST: 127.0.0.1
+      ADQUANT_CH_PORT: "8123"
+      ADQUANT_CH_DATABASE: adquant
+      ADQUANT_CH_USER: adquant_ch_ingest
+      ADQUANT_CH_PASSWORD: adquant_ch_ingest
+      ADQUANT_CH_MIGRATE_USER: adquant_ch_migrate
+      ADQUANT_CH_MIGRATE_PASSWORD: adquant_ch_migrate
+      ADQUANT_CH_INGEST_USER: adquant_ch_ingest
+      ADQUANT_CH_INGEST_PASSWORD: adquant_ch_ingest
+      ADQUANT_CH_ANALYTICS_USER: adquant_ch_analytics_ro
+      ADQUANT_CH_ANALYTICS_PASSWORD: adquant_ch_analytics_ro
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install locked dependencies
+        run: uv sync --locked
+
+      - name: Provision PostgreSQL & ClickHouse runtime roles
+        run: |
+          uv run python - <<'PY'
+          import urllib.request
+          import psycopg
+
+          with psycopg.connect("postgresql://adquant_migrate:adquant_migrate@127.0.0.1:5432/adquant", autocommit=True) as conn:
+              conn.execute("""
+                  DO $$
+                  BEGIN
+                      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'adquant_app') THEN
+                          CREATE ROLE adquant_app WITH LOGIN PASSWORD 'adquant_app';
+                      END IF;
+                  END
+                  $$;
+              """)
+              conn.execute("GRANT CONNECT ON DATABASE adquant TO adquant_app;")
+              conn.execute("GRANT USAGE ON SCHEMA public TO adquant_app;")
+
+          ch_statements = [
+              "CREATE DATABASE IF NOT EXISTS adquant",
+              "CREATE USER IF NOT EXISTS adquant_ch_ingest IDENTIFIED WITH sha256_password BY 'adquant_ch_ingest'",
+              "CREATE USER IF NOT EXISTS adquant_ch_analytics_ro IDENTIFIED WITH sha256_password BY 'adquant_ch_analytics_ro'",
+              "GRANT SELECT, INSERT, ALTER DELETE ON adquant.* TO adquant_ch_ingest",
+              "GRANT SELECT ON adquant.* TO adquant_ch_analytics_ro",
+          ]
+          for stmt in ch_statements:
+              req = urllib.request.Request(
+                  "http://127.0.0.1:8123/?user=adquant_ch_migrate&password=adquant_ch_migrate",
+                  data=stmt.encode("utf-8"),
+                  method="POST",
+              )
+              with urllib.request.urlopen(req, timeout=10) as resp:
+                  assert resp.status == 200, f"ClickHouse init failed: {stmt}"
+          PY
+
+      - name: Run database migrations
+        run: uv run adquant migrate --target all
+
+      - name: Run live PostgreSQL + ClickHouse integration test suite
+        run: uv run pytest -v tests/integration/

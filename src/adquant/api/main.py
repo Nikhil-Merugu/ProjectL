@@ -1,13 +1,11 @@
 from __future__ import annotations
 
 import hmac
-import json
+import logging
+import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import date, datetime
-from decimal import Decimal
-from email.message import Message
-from email.parser import BytesParser
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from uuid import uuid4
@@ -15,7 +13,6 @@ from uuid import uuid4
 from fastapi import Depends, FastAPI, Query, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
-from pydantic import BaseModel, ConfigDict
 
 from adquant.agent.investigator import investigate_question
 from adquant.agent.models import (
@@ -30,10 +27,13 @@ from adquant.agent.providers import (
     verify_provider_key,
 )
 from adquant.agent.schema_mapper import propose_column_mapping
+from adquant.api.ingest_helpers import (
+    extract_tabular_request_inputs as _extract_tabular_request_inputs,
+)
 from adquant.bidding.dry_run import compare_existing_dry_runs, run_dry_run
 from adquant.bidding.engine import BiddingRunRequest, BiddingRunResult, run_bidding
 from adquant.bidding.models import DryRunDiffReport, DryRunRequest
-from adquant.config import Settings, get_settings, resolve_project_dir
+from adquant.config import Settings, get_settings
 from adquant.db.clickhouse import ClickHouseRepository
 from adquant.db.local_session import resolve_pg_ch
 from adquant.db.postgres import PostgresRepository
@@ -129,6 +129,17 @@ async def get_access_context(request: Request) -> AccessContext:
     return AccessContext.local_unrestricted()
 
 
+def _enforce_not_synthetic_demo_only(cfg: Settings, action: str) -> None:
+    if cfg.demo_synthetic_only:
+        raise AdquantError(
+            ErrorCode.UNAUTHORIZED,
+            f"{action} is disabled when ADQUANT_DEMO_SYNTHETIC_ONLY=true. "
+            "Use /v1/ingest/demo for synthetic demo data, or configure "
+            "ADQUANT_MODE=remote with a strong ADQUANT_REMOTE_AUTH_TOKEN.",
+            details={"auth_stage": "authorization", "demo_synthetic_only": True},
+        )
+
+
 def create_app(
     settings: Settings | None = None,
     *,
@@ -137,6 +148,14 @@ def create_app(
     access_context_override: AccessContext | None = None,
 ) -> FastAPI:
     cfg = settings or get_settings()
+    if cfg.mode == "local" and not cfg.demo_synthetic_only and (
+        os.environ.get("VERCEL") or cfg.api_host in {"0.0.0.0", "::"}
+    ):
+        logging.getLogger("adquant.api").warning(
+            "adquant is running on a non-loopback/hosted interface with ADQUANT_MODE=local "
+            "(unrestricted access). For public URLs, set ADQUANT_MODE=remote with a strong "
+            "ADQUANT_REMOTE_AUTH_TOKEN, or set ADQUANT_DEMO_SYNTHETIC_ONLY=true."
+        )
     pg, ch, owns_pg, owns_ch = resolve_pg_ch(cfg, pg_repo=pg_repo, ch_repo=ch_repo)
     storage_backend = (
         "local_session" if bool(getattr(pg, "is_local_session", False)) else "database"
@@ -259,6 +278,9 @@ def create_app(
                 status_code=status.HTTP_200_OK,
                 content={
                     "status": "ready",
+                    "mode": cfg.mode,
+                    "auth_required": cfg.mode == "remote",
+                    "demo_synthetic_only": cfg.demo_synthetic_only,
                     "storage_backend": storage_backend,
                     "postgres": "session" if storage_backend == "local_session" else "ready",
                     "clickhouse": "session" if storage_backend == "local_session" else "ready",
@@ -399,195 +421,18 @@ def create_app(
             raise AdquantError(ErrorCode.NOT_FOUND, "Dashboard UI asset not found")
         return HTMLResponse(content=html_path.read_text(encoding="utf-8"))
 
-    class TabularIngestPayload(BaseModel):
-        model_config = ConfigDict(extra="forbid")
-
-        search_term_csv: str | None = None
-        sku_economics_csv: str | None = None
-        report_filename: str = "amazon_search_term_report.csv"
-        economics_filename: str = "sku_unit_economics.csv"
-        snapshot_name: str | None = None
-        replace: bool = True
-        use_examples: bool = False
-        use_bundled_examples: bool = False
-        baseline_policy_version: str = "v1"
-        candidate_policy_version: str = "v2"
-        random_seed: int = 42
-        default_price: Decimal | None = None
-        default_margin_pct: Decimal | None = None
-        default_inventory_units: int | None = None
-        default_avg_daily_sales: Decimal | None = None
-        default_daily_budget: Decimal | None = None
-        default_initial_bid: Decimal | None = None
-        column_mapping: dict[str, str] | None = None
-
-    def _parse_multipart_upload(
-        content_type: str, body: bytes
-    ) -> tuple[bytes | None, str, bytes | None, str, TabularIngestPayload]:
-        raw_msg = (
-            f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1")
-            + body
+    @fastapi_app.get("/static/app.js")
+    async def dashboard_app_js() -> Response:
+        js_path = Path(__file__).resolve().parent / "static" / "app.js"
+        if not js_path.is_file():
+            raise AdquantError(ErrorCode.NOT_FOUND, "Dashboard script asset not found")
+        return Response(
+            content=js_path.read_text(encoding="utf-8"),
+            media_type="application/javascript; charset=utf-8",
         )
-        msg = BytesParser().parsebytes(raw_msg)
-        if not msg.is_multipart():
-            raise AdquantError(ErrorCode.INVALID_INPUT, "Malformed multipart/form-data payload")
-        raw_parts: dict[str, tuple[bytes, str | None]] = {}
-        subparts = msg.get_payload()
-        if isinstance(subparts, list):
-            for part in subparts:
-                if not isinstance(part, Message):
-                    continue
-                name = part.get_param("name", header="content-disposition")
-                fname = part.get_filename()
-                part_payload = part.get_payload(decode=True)
-                if isinstance(name, str) and isinstance(part_payload, bytes):
-                    raw_parts[name] = (part_payload, fname)
-
-        def _text_field(k: str) -> str | None:
-            item = raw_parts.get(k)
-            return item[0].decode("utf-8").strip() if item is not None else None
-
-        rep_entry = raw_parts.get("report_file") or raw_parts.get("search_term_file")
-        econ_entry = raw_parts.get("economics_file") or raw_parts.get("sku_economics_file")
-        rep_bytes = rep_entry[0] if rep_entry is not None else None
-        rep_name = (
-            rep_entry[1]
-            if rep_entry is not None and rep_entry[1]
-            else "amazon_search_term_report.csv"
-        )
-        econ_bytes = econ_entry[0] if econ_entry is not None else None
-        econ_name = (
-            econ_entry[1]
-            if econ_entry is not None and econ_entry[1]
-            else "sku_unit_economics.csv"
-        )
-
-        raw_col_map = _text_field("column_mapping")
-        parsed_col_map: dict[str, str] | None = None
-        if raw_col_map:
-            try:
-                loaded_map = json.loads(raw_col_map)
-                if not isinstance(loaded_map, dict):
-                    raise ValueError("column_mapping must be a JSON object")
-                parsed_col_map = {str(k): str(v) for k, v in loaded_map.items() if v}
-            except Exception as exc:
-                raise AdquantError(
-                    ErrorCode.INVALID_INPUT,
-                    f"Invalid column_mapping JSON: {exc}",
-                ) from exc
-
-        meta = TabularIngestPayload(
-            search_term_csv=_text_field("search_term_csv"),
-            sku_economics_csv=_text_field("sku_economics_csv"),
-            snapshot_name=_text_field("snapshot_name"),
-            replace=((_text_field("replace") or "true").lower() != "false"),
-            use_examples=((_text_field("use_examples") or "false").lower() == "true"),
-            use_bundled_examples=(
-                (_text_field("use_bundled_examples") or "false").lower() == "true"
-            ),
-            baseline_policy_version=_text_field("baseline_policy_version") or "v1",
-            candidate_policy_version=_text_field("candidate_policy_version") or "v2",
-            random_seed=int(v) if (v := _text_field("random_seed")) else 42,
-            default_price=(
-                Decimal(v) if (v := _text_field("default_price")) else None
-            ),
-            default_margin_pct=(
-                Decimal(v) if (v := _text_field("default_margin_pct")) else None
-            ),
-            default_inventory_units=(
-                int(v) if (v := _text_field("default_inventory_units")) else None
-            ),
-            default_avg_daily_sales=(
-                Decimal(v) if (v := _text_field("default_avg_daily_sales")) else None
-            ),
-            default_daily_budget=(
-                Decimal(v) if (v := _text_field("default_daily_budget")) else None
-            ),
-            default_initial_bid=(
-                Decimal(v) if (v := _text_field("default_initial_bid")) else None
-            ),
-            column_mapping=parsed_col_map,
-        )
-        return rep_bytes, rep_name, econ_bytes, econ_name, meta
-
-    def _resolve_example_bytes() -> tuple[bytes, bytes]:
-        ex_dir = resolve_project_dir("examples")
-        str_path = ex_dir / "amazon_search_term_report.csv"
-        econ_path = ex_dir / "sku_unit_economics.csv"
-        if not str_path.is_file() or not econ_path.is_file():
-            raise AdquantError(
-                ErrorCode.NOT_FOUND,
-                "Bundled example CSV files were not found under examples/",
-            )
-        return str_path.read_bytes(), econ_path.read_bytes()
-
-    async def _extract_tabular_request_inputs(
-        request: Request,
-    ) -> tuple[
-        bytes,
-        str,
-        bytes | None,
-        str,
-        TabularIngestPayload,
-        DefaultEconomicsParams,
-        str | None,
-    ]:
-        ctype = request.headers.get("content-type", "")
-        raw_body = await request.body()
-        rep_bytes: bytes | None = None
-        rep_name = "amazon_search_term_report.csv"
-        econ_bytes: bytes | None = None
-        econ_name = "sku_unit_economics.csv"
-
-        if "multipart/form-data" in ctype.lower():
-            rep_bytes, rep_name, econ_bytes, econ_name, payload = _parse_multipart_upload(
-                ctype, raw_body
-            )
-        else:
-            try:
-                payload = TabularIngestPayload.model_validate(json.loads(raw_body or b"{}"))
-            except Exception as exc:
-                raise AdquantError(
-                    ErrorCode.INVALID_INPUT, f"Invalid ingest payload: {exc}"
-                ) from exc
-            rep_name = payload.report_filename
-            econ_name = payload.economics_filename
-            if payload.search_term_csv is not None:
-                rep_bytes = payload.search_term_csv.encode("utf-8")
-            if payload.sku_economics_csv is not None:
-                econ_bytes = payload.sku_economics_csv.encode("utf-8")
-
-        if payload.use_examples or payload.use_bundled_examples:
-            rep_bytes, econ_bytes = _resolve_example_bytes()
-            rep_name = "amazon_search_term_report.csv"
-            econ_name = "sku_unit_economics.csv"
-            snap_name: str | None = payload.snapshot_name or "examples-34d"
-        else:
-            snap_name = payload.snapshot_name
-
-        if rep_bytes is None:
-            raise AdquantError(
-                ErrorCode.INVALID_INPUT,
-                "Missing Search Term Report upload (report_file / search_term_file)",
-            )
-
-        defaults_kwargs: dict[str, Any] = {}
-        if payload.default_price is not None:
-            defaults_kwargs["default_price"] = payload.default_price
-        if payload.default_margin_pct is not None:
-            defaults_kwargs["default_margin_pct"] = payload.default_margin_pct
-        if payload.default_inventory_units is not None:
-            defaults_kwargs["default_inventory_units"] = payload.default_inventory_units
-        if payload.default_avg_daily_sales is not None:
-            defaults_kwargs["default_avg_daily_sales"] = payload.default_avg_daily_sales
-        if payload.default_daily_budget is not None:
-            defaults_kwargs["default_daily_budget"] = payload.default_daily_budget
-        if payload.default_initial_bid is not None:
-            defaults_kwargs["default_initial_bid"] = payload.default_initial_bid
-        default_econ = DefaultEconomicsParams(**defaults_kwargs)
-        return rep_bytes, rep_name, econ_bytes, econ_name, payload, default_econ, snap_name
 
     async def _handle_tabular_ingest(request: Request) -> SnapshotSealSummary:
+        _enforce_not_synthetic_demo_only(cfg, "Custom report ingestion")
         (
             rep_bytes,
             rep_name,
@@ -618,6 +463,7 @@ def create_app(
         request: Request,
         _ctx: Annotated[AccessContext, Depends(get_access_context)],
     ) -> ReportInspectionResult:
+        _enforce_not_synthetic_demo_only(cfg, "Custom report inspection")
         (
             rep_bytes,
             rep_name,
@@ -819,6 +665,7 @@ def create_app(
         request: Request,
         _ctx: Annotated[AccessContext, Depends(get_access_context)],
     ) -> ConfirmAndRunResult:
+        _enforce_not_synthetic_demo_only(cfg, "Custom report ingestion")
         (
             rep_bytes,
             rep_name,

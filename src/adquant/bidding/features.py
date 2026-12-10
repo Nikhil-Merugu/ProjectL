@@ -60,6 +60,7 @@ class FrozenFeatureBatch:
     spend_today_cents: NDArray[np.float64]
     campaign_statuses: tuple[str, ...]
     previous_bid_cents: NDArray[np.float64]
+    reference_bid_cents: NDArray[np.float64]
 
     @classmethod
     def create(
@@ -90,6 +91,7 @@ class FrozenFeatureBatch:
         spend_today_cents: NDArray[np.float64] | list[float],
         campaign_statuses: tuple[str, ...] | list[str],
         previous_bid_cents: NDArray[np.float64] | list[float],
+        reference_bid_cents: NDArray[np.float64] | list[float] | None = None,
     ) -> FrozenFeatureBatch:
         utc_hour = ensure_utc(decision_hour)
         if utc_hour.minute != 0 or utc_hour.second != 0 or utc_hour.microsecond != 0:
@@ -140,6 +142,11 @@ class FrozenFeatureBatch:
         budget_arr = _readonly_copy_f64(daily_budget_cents)
         spend_arr = _readonly_copy_f64(spend_today_cents)
         prev_arr = _readonly_copy_f64(previous_bid_cents)
+        ref_arr = (
+            prev_arr
+            if reference_bid_cents is None
+            else _readonly_copy_f64(reference_bid_cents)
+        )
 
         all_arrays = (
             clicks_arr,
@@ -160,6 +167,7 @@ class FrozenFeatureBatch:
             budget_arr,
             spend_arr,
             prev_arr,
+            ref_arr,
         )
         if any(arr.shape != (n,) for arr in all_arrays):
             raise AdquantError(
@@ -210,6 +218,7 @@ class FrozenFeatureBatch:
             spend_today_cents=spend_arr,
             campaign_statuses=statuses,
             previous_bid_cents=prev_arr,
+            reference_bid_cents=ref_arr,
         )
 
 
@@ -395,14 +404,25 @@ def build_feature_batch_from_arrays(
         clusters.append(cluster_id)
         terms.append(term)
 
-        clicks_list.append(ent_clicks.get(ent_key, 0))
-        orders_list.append(ent_orders.get(ent_key, 0))
-        clu_clicks_list.append(cluster_clicks.get(clu_key, 0))
-        clu_orders_list.append(cluster_orders.get(clu_key, 0))
-        sku_clicks_list.append(sku_clicks.get(sku_id, 0))
-        sku_orders_list.append(sku_orders.get(sku_id, 0))
-        ds_clicks_list.append(dataset_clicks)
-        ds_orders_list.append(dataset_orders)
+        ent_c = ent_clicks.get(ent_key, 0)
+        ent_o = ent_orders.get(ent_key, 0)
+        # Leave-one-out peer counts: subtract the entity's own clicks/orders before
+        # building the empirical prior so each term's data is never double-counted.
+        loo_clu_c = max(0, cluster_clicks.get(clu_key, 0) - ent_c)
+        loo_clu_o = min(loo_clu_c, max(0, cluster_orders.get(clu_key, 0) - ent_o))
+        loo_sku_c = max(0, sku_clicks.get(sku_id, 0) - ent_c)
+        loo_sku_o = min(loo_sku_c, max(0, sku_orders.get(sku_id, 0) - ent_o))
+        loo_ds_c = max(0, dataset_clicks - ent_c)
+        loo_ds_o = min(loo_ds_c, max(0, dataset_orders - ent_o))
+
+        clicks_list.append(ent_c)
+        orders_list.append(ent_o)
+        clu_clicks_list.append(loo_clu_c)
+        clu_orders_list.append(loo_clu_o)
+        sku_clicks_list.append(loo_sku_c)
+        sku_orders_list.append(loo_sku_o)
+        ds_clicks_list.append(loo_ds_c)
+        ds_orders_list.append(loo_ds_o)
 
         rev_list.append(float(ent_rev.get(ent_key, 0)))
         price_list.append(float(operational.price_cents[op_idx]))
@@ -795,16 +815,32 @@ class ReplayFeatureStepper:
             budget[i] = float(op.daily_budget_cents[op_idx])
             statuses.append(op.campaign_statuses[op_idx])
 
+        ent_c = self._ent_clicks.copy()
+        ent_o = self._ent_orders.copy()
+        # Leave-one-out peer counts so the term's own observations are not double-counted.
+        loo_clu_c = np.maximum(self._clu_clicks[self._ent_clu_idx] - ent_c, 0)
+        loo_clu_o = np.minimum(
+            loo_clu_c, np.maximum(self._clu_orders[self._ent_clu_idx] - ent_o, 0)
+        )
+        loo_sku_c = np.maximum(self._sku_clicks[self._ent_sku_idx] - ent_c, 0)
+        loo_sku_o = np.minimum(
+            loo_sku_c, np.maximum(self._sku_orders[self._ent_sku_idx] - ent_o, 0)
+        )
+        loo_ds_c = np.maximum(np.full(n, self._dataset_clicks, dtype=np.int64) - ent_c, 0)
+        loo_ds_o = np.minimum(
+            loo_ds_c, np.maximum(np.full(n, self._dataset_orders, dtype=np.int64) - ent_o, 0)
+        )
+
         return ReplayHourState(
             decision_hour=hour_ts,
-            clicks=self._ent_clicks.copy(),
-            orders=self._ent_orders.copy(),
-            cluster_clicks=self._clu_clicks[self._ent_clu_idx],
-            cluster_orders=self._clu_orders[self._ent_clu_idx],
-            sku_clicks=self._sku_clicks[self._ent_sku_idx],
-            sku_orders=self._sku_orders[self._ent_sku_idx],
-            dataset_clicks=np.full(n, self._dataset_clicks, dtype=np.int64),
-            dataset_orders=np.full(n, self._dataset_orders, dtype=np.int64),
+            clicks=ent_c,
+            orders=ent_o,
+            cluster_clicks=loo_clu_c,
+            cluster_orders=loo_clu_o,
+            sku_clicks=loo_sku_c,
+            sku_orders=loo_sku_o,
+            dataset_clicks=loo_ds_c,
+            dataset_orders=loo_ds_o,
             attributed_revenue_cents=self._ent_rev.copy(),
             price_cents=price,
             cogs_cents=cogs,
@@ -827,7 +863,10 @@ class ReplayFeatureStepper:
         return out
 
     def make_batch(
-        self, state: ReplayHourState, previous_bid_cents: NDArray[np.float64]
+        self,
+        state: ReplayHourState,
+        previous_bid_cents: NDArray[np.float64],
+        reference_bid_cents: NDArray[np.float64] | None = None,
     ) -> FrozenFeatureBatch:
         return FrozenFeatureBatch.create(
             snapshot_id=self.snapshot.snapshot_id,
@@ -855,6 +894,7 @@ class ReplayFeatureStepper:
             spend_today_cents=state.spend_today_cents,
             campaign_statuses=state.campaign_statuses,
             previous_bid_cents=previous_bid_cents,
+            reference_bid_cents=reference_bid_cents,
         )
 
 

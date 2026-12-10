@@ -318,3 +318,137 @@ def test_pure_policy_composition_eligibility_and_audit_trace() -> None:
             campaign_statuses=["active"],
             previous_bid_cents=[50.0],
         )
+
+
+def test_budget_pacing_does_not_compound_across_consecutive_hours() -> None:
+    """30% early spend with zero additional spend must hold steady at 85c, not compound to 44c."""
+    cfg = PolicyConfig()
+    prev_bid = np.array([100.0], dtype=np.float64)
+    ref_bid = np.array([100.0], dtype=np.float64)
+    bids_by_hour: list[int] = []
+
+    for utc_hour in range(1, 7):
+        res = apply_guardrails(
+            raw_bid_cents=[100.0],
+            previous_bid_cents=prev_bid,
+            reference_bid_cents=ref_bid,
+            inventory_units=[200.0],
+            avg_daily_sales=[10.0],
+            spend_today_cents=[3_000.0],  # 30% of 10_000 budget, flat across hours
+            daily_budget_cents=[10_000.0],
+            utc_hour=utc_hour,
+            config=cfg,
+        )
+        bids_by_hour.append(int(res.final_bid_cents[0]))
+        prev_bid = res.final_bid_cents.astype(np.float64)
+        budget_active = res.stage_traces[1].affected_mask
+        ref_bid = np.where(~budget_active, prev_bid, ref_bid)
+
+    # Hours 1..5: 0.30 > 1.25 * (h / 24) -> breaker active, steady 85c (never compounding)
+    assert bids_by_hour[:5] == [85, 85, 85, 85, 85]
+    # Hour 6: 0.30 <= 1.25 * (6 / 24) = 0.3125 -> breaker clears, recovers to 100c
+    assert bids_by_hour[5] == 100
+
+
+def test_feature_builder_uses_leave_one_out_prior_counts() -> None:
+    """Term's own clicks/orders must be subtracted from cluster, SKU, and dataset priors."""
+    from datetime import timedelta
+
+    from adquant.bidding.features import build_feature_batch_from_arrays
+    from adquant.db.models import (
+        EntityUniverseArrays,
+        HourlyTelemetryArrays,
+        OperationalSnapshotArrays,
+        SnapshotRecord,
+    )
+
+    snap_id = uuid4()
+    start = datetime(2026, 6, 1, 0, 0, tzinfo=UTC)
+    hour = start + timedelta(days=30)
+    c1 = UUID("00000000-0000-0000-0000-000000000001")
+    c2 = UUID("00000000-0000-0000-0000-000000000002")
+
+    snapshot = SnapshotRecord(
+        snapshot_id=snap_id,
+        profile="tiny",
+        root_seed=42,
+        warmup_start_ts=start,
+        eval_start_ts=hour,
+        eval_end_ts=hour + timedelta(hours=1),
+        attribution_cutoff_ts=hour + timedelta(hours=1),
+        status="sealed",
+    )
+    # Term A is alone in cluster "solo" (SKU1); Term B & C share cluster "shared" (SKU1).
+    universe = EntityUniverseArrays(
+        campaign_ids=[c1, c2, c2],
+        sku_ids=["SKU1", "SKU1", "SKU1"],
+        cluster_ids=["solo", "shared", "shared"],
+        search_terms=["term_a", "term_b", "term_c"],
+        initial_bid_cents=[100, 100, 100],
+        is_thin_data=[False, False, False],
+    )
+    t_hour = hour - timedelta(hours=1)
+    telemetry = HourlyTelemetryArrays(
+        hour_ts=[t_hour, t_hour, t_hour],
+        campaign_ids=[c1, c2, c2],
+        sku_ids=["SKU1", "SKU1", "SKU1"],
+        cluster_ids=["solo", "shared", "shared"],
+        search_terms=["term_a", "term_b", "term_c"],
+        impressions=[100, 100, 100],
+        clicks=[10, 20, 30],
+        orders=[2, 4, 6],
+        spend_cents=[500, 500, 500],
+        revenue_cents=[4000, 8000, 12000],
+    )
+    operational = OperationalSnapshotArrays(
+        effective_hour_ts=[hour, hour],
+        sku_ids=["SKU1", "SKU1"],
+        campaign_ids=[c1, c2],
+        price_cents=[2000, 2000],
+        cogs_cents=[800, 800],
+        fulfillment_fee_cents=[200, 200],
+        margin_fraction=[0.5, 0.5],
+        inventory_units=[200, 200],
+        avg_daily_sales=[10.0, 10.0],
+        daily_budget_cents=[10_000, 10_000],
+        campaign_statuses=["active", "active"],
+    )
+
+    batch = build_feature_batch_from_arrays(
+        snapshot=snapshot,
+        decision_hour=hour,
+        universe=universe,
+        telemetry=telemetry,
+        operational=operational,
+    )
+    # Sorted by (campaign_id, search_term): term_a (idx 0), term_b (idx 1), term_c (idx 2)
+    # term_a: alone in "solo" -> peer cluster_clicks=0, peer sku_clicks=50, peer ds_clicks=50
+    assert int(batch.clicks[0]) == 10
+    assert int(batch.orders[0]) == 2
+    assert int(batch.cluster_clicks[0]) == 0
+    assert int(batch.cluster_orders[0]) == 0
+    assert int(batch.sku_clicks[0]) == 50
+    assert int(batch.sku_orders[0]) == 10
+    assert int(batch.dataset_clicks[0]) == 50
+    assert int(batch.dataset_orders[0]) == 10
+
+    # term_b: shares "shared" with term_c -> peer cluster_clicks=30, peer cluster_orders=6
+    assert int(batch.clicks[1]) == 20
+    assert int(batch.cluster_clicks[1]) == 30
+    assert int(batch.cluster_orders[1]) == 6
+    assert int(batch.sku_clicks[1]) == 40
+    assert int(batch.sku_orders[1]) == 8
+
+    # Verify estimate_cvr falls back to SKU for term_a (since peer cluster is empty)
+    est = estimate_cvr(
+        clicks=batch.clicks,
+        orders=batch.orders,
+        cluster_clicks=batch.cluster_clicks,
+        cluster_orders=batch.cluster_orders,
+        sku_clicks=batch.sku_clicks,
+        sku_orders=batch.sku_orders,
+        dataset_clicks=batch.dataset_clicks,
+        dataset_orders=batch.dataset_orders,
+    )
+    assert est.prior_fallback_sources == ("sku", "cluster", "cluster")
+

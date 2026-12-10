@@ -28,3 +28,23 @@ def test_cli_help_exits_zero() -> None:
     assert result.exit_code == 0
     assert "seed" in result.stdout
     assert "dry-run" in result.stdout
+
+
+def test_demo_synthetic_only_blocks_custom_uploads_and_reports_auth_posture() -> None:
+    from fastapi.testclient import TestClient
+
+    from adquant.api.main import create_app
+
+    cfg = Settings(mode="local", storage_backend="session", demo_synthetic_only=True)
+    with TestClient(create_app(cfg)) as client:
+        ready = client.get("/health/ready")
+        assert ready.status_code == 200
+        body = ready.json()
+        assert body["mode"] == "local"
+        assert body["auth_required"] is False
+        assert body["demo_synthetic_only"] is True
+
+        blocked = client.post("/v1/ingest/inspect")
+        assert blocked.status_code == 403
+        assert blocked.json()["error"]["code"] == "UNAUTHORIZED"
+

@@ -118,6 +118,7 @@ def apply_guardrails(
     daily_budget_cents: ArrayLike,
     utc_hour: int,
     config: PolicyConfig,
+    reference_bid_cents: ArrayLike | None = None,
 ) -> GuardrailResult:
     """Pure vectorized guardrail pipeline preserving safety precedence without mutating inputs."""
     if not (0 <= utc_hour <= 23):
@@ -129,13 +130,21 @@ def apply_guardrails(
     bid = _as_validated_f64(raw_bid_cents, "raw_bid_cents")
     n = bid.shape[0]
     prev_bid = _as_validated_f64(previous_bid_cents, "previous_bid_cents", n)
+    ref_bid = (
+        prev_bid
+        if reference_bid_cents is None
+        else _as_validated_f64(reference_bid_cents, "reference_bid_cents", n)
+    )
     inv = _as_validated_f64(inventory_units, "inventory_units", n)
     sales = _as_validated_f64(avg_daily_sales, "avg_daily_sales", n)
     spend = _as_validated_f64(spend_today_cents, "spend_today_cents", n)
     budget = _as_validated_f64(daily_budget_cents, "daily_budget_cents", n)
 
-    if np.any(prev_bid <= 0.0):
-        raise AdquantError(ErrorCode.INVALID_INPUT, "previous_bid_cents must be positive")
+    if np.any(prev_bid <= 0.0) or np.any(ref_bid <= 0.0):
+        raise AdquantError(
+            ErrorCode.INVALID_INPUT,
+            "previous_bid_cents and reference_bid_cents must be positive",
+        )
     if np.any(inv < 0.0) or np.any(sales < 0.0) or np.any(spend < 0.0):
         raise AdquantError(
             ErrorCode.INVALID_INPUT,
@@ -166,11 +175,14 @@ def apply_guardrails(
     )
 
     # Stage 2: Budget pacing circuit breaker
+    # Dampen relative to the fixed pre-breaker reference bid (ref_bid) rather than the
+    # already-dampened prev_bid so persistent over-pacing holds a steady cut instead of
+    # compounding 15% every consecutive hour when spend has stopped.
     budget_before = bid.copy()
     expected_fraction = float(utc_hour) / 24.0
     spend_ratio = spend / budget
     budget_mask = spend_ratio > (config.budget_pacing_multiplier * expected_fraction)
-    bid = np.where(budget_mask, np.minimum(bid, prev_bid) * config.budget_dampener, bid)
+    bid = np.where(budget_mask, np.minimum(bid, ref_bid) * config.budget_dampener, bid)
     budget_after = bid.copy()
     budget_trace = GuardrailStageTrace(
         stage_name="budget",
