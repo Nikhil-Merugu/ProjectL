@@ -118,7 +118,7 @@ The MCP server (`uv run adquant mcp --transport stdio|http`) exposes **4 read-on
 
 ## Benchmarks & Honest Reporting
 
-Two-tier reproducible benchmarks (`2` warm-up runs discarded + `10` measured repetitions; see [`BENCHMARKS.md`](BENCHMARKS.md)):
+Two-tier reproducible benchmarks (see [`BENCHMARKS.md`](BENCHMARKS.md)). Tier A uses `2` warm-up runs discarded + `10` measured repetitions. Tier B (live Docker PostgreSQL 16 + ClickHouse 24.11 run) uses `1` warm-up + `3` measured repetitions, so its p95 values are based on fewer samples:
 
 | Tier & Workload | Scope | p50 (ms) | p95 (ms) | Throughput |
 |---|---|---:|---:|---:|
@@ -126,12 +126,15 @@ Two-tier reproducible benchmarks (`2` warm-up runs discarded + `10` measured rep
 | `replay_30d_demo_1_44m` | Tier A: 2k entities x 720h x 2 policies | 1,339.83 | 1,516.04 | 2,149,526.4 dec/s |
 | `replay_30d_full_36m` | Tier A: 50k entities x 720h x 2 policies | 35,179.95 | 47,632.89 | 2,046,620.3 dec/s |
 | `replay_90d_full_108m` | Tier A: 50k entities x 2,160h x 2 policies | 84,052.38 | 135,531.27 | 2,569,826.1 dec/s |
-| Loopback `GET /health/ready` | Tier B Loopback ASGI (10 parallel workers, zero DB I/O) | 6.01 | 8.94 | 116.4 req/s |
-| Loopback `GET /v1/metrics/profitability` | Tier B Loopback ASGI (10 parallel workers, zero DB I/O) | 7.69 | 10.74 | 130.0 req/s |
-| Loopback `POST /v1/agent/ask` | Tier B Loopback ASGI (10 parallel workers, zero DB I/O) | 34.43 | 50.21 | 29.3 req/s |
-| Live PostgreSQL 16 + ClickHouse E2E | Tier B Live DB (`50k` CH read/insert, `POST /v1/bidding/run`) | — | — | `not_run_on_host` (`5432`/`8123` offline) |
+| Loopback `GET /health/ready` | Tier B Loopback ASGI (10 parallel workers, zero DB I/O) | 3.23 | 9.75 | 95.5 req/s |
+| Loopback `GET /v1/metrics/profitability` | Tier B Loopback ASGI (10 parallel workers, zero DB I/O) | 3.08 | 3.21 | 324.5 req/s |
+| Loopback `POST /v1/agent/ask` | Tier B Loopback ASGI (10 parallel workers, zero DB I/O) | 22.90 | 23.90 | 43.7 req/s |
+| Live ClickHouse `bid_decision_log` insert (50k rows) | Tier B Live DB (PostgreSQL 16 + ClickHouse 24.11) | 1,809.92 | 2,126.63 | 27,625.5 rows/s |
+| Live `GET /v1/metrics/profitability` (10 async workers) | Tier B Live DB (PostgreSQL 16 + ClickHouse 24.11) | 27.97 | 30.99 | 35.8 req/s |
+| Live `POST /v1/agent/ask` (10 async workers) | Tier B Live DB (PostgreSQL 16 + ClickHouse 24.11) | 52.84 | 57.14 | 18.9 req/s |
+| Live `POST /v1/bidding/run` E2E (50k entities) | Tier B Live DB (PostgreSQL 16 + ClickHouse 24.11) | 176,191.70 | 185,100.68 | — |
 
-> **Tier Separation:** Tier A measures CPU & memory compute throughput strictly in-memory; Tier B isolates loopback ASGI concurrency (`10` parallel `httpx` workers) cleanly from live PostgreSQL 16 + ClickHouse database I/O (`not_run_on_host` when `127.0.0.1:5432`/`8123` are not listening; run `uv run python scripts/benchmark.py --tier-b-only --warmup 2 --repeats 10 --write-md BENCHMARKS.md` when services are active).
+> **Tier Separation:** Tier A measures CPU & memory compute throughput strictly in-memory; Tier B isolates loopback ASGI concurrency (`10` parallel `httpx` workers) cleanly from live PostgreSQL 16 + ClickHouse database I/O. The live Tier B rows were measured against the Docker Compose stack; the 50k-entity `POST /v1/bidding/run` E2E path is the slowest measurement (~3 minutes p50), dominated by ClickHouse feature reads. Reproduce with `uv run python scripts/benchmark.py --tier-b-only --warmup 1 --repeats 3 --write-md BENCHMARKS.md` while the Docker services are running.
 
 ---
 
@@ -144,7 +147,7 @@ Two-tier reproducible benchmarks (`2` warm-up runs discarded + `10` measured rep
   - `src/adquant/agent/investigator.py`: Bounded multi-step investigator (`MAX_AGENT_STEPS = 5`) strictly backed by read-only FastMCP tools with grounding-gate verification of cited dollar amounts, percentages, and reason codes.
   - `tests/eval/test_phase11_agent_eval.py`: 16 named end-to-end faithfulness evaluations covering intent routing, verbatim numeric grounding, and strict refusal behavior.
 - **Phase 11.3 — Multi-Repetition Two-Tier Benchmarks (`p50`/`p95`), Production Concurrency/Recovery Tests, and Final GitHub Presentation & Architecture Diagrams**
-  - `scripts/benchmark.py` & `BENCHMARKS.md`: 2 warm-up + 10 measured repetitions across Tier A (in-memory vectorized compute up to 108M decisions) and Tier B (10-worker loopback ASGI concurrency & live DB benchmarks).
+  - `scripts/benchmark.py` & `BENCHMARKS.md`: Tier A (in-memory vectorized compute up to 108M decisions) uses 2 warm-up + 10 measured repetitions. Tier B (10-worker loopback ASGI concurrency & live Docker PostgreSQL + ClickHouse benchmarks) uses 1 warm-up + 3 measured repetitions.
   - `tests/integration/test_phase11_production_validation.py`: Concurrent write lock conflict (`409 EXECUTION_CONFLICT`) with lock-free parallel reads, partial-write crash recovery, and cross-format canonical digest parity.
   - `docs/ARCHITECTURE.md` & `docs/screenshots/`: Complete architecture documentation and real UI screenshots of the final dashboard.
 - **Phase 12 — BYOK Multi-Provider Gate, Chat-First File Traversal, and Inline MCP Audit Workspace**

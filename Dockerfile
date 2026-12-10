@@ -10,8 +10,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 COPY pyproject.toml uv.lock README.md ./
+RUN uv sync --frozen --no-dev --no-install-project
+
 COPY src ./src
 COPY migrations ./migrations
+COPY examples ./examples
 
 RUN uv sync --frozen --no-dev --no-editable \
     && useradd --create-home --shell /bin/bash adquant \

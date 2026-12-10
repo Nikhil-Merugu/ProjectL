@@ -93,7 +93,7 @@ SELECT
     initial_bid_cents
 FROM entity_universe
 WHERE snapshot_id = {snapshot_id:UUID}
-ORDER BY (campaign_id, search_term)
+ORDER BY (toString(campaign_id), search_term)
 """
 
 _SQL_READ_TELEMETRY_RANGE = """
@@ -407,6 +407,7 @@ class ClickHouseRepository:
                 database=self._settings.ch_database,
                 connect_timeout=self._settings.ch_query_timeout_sec,
                 send_receive_timeout=self._settings.ch_query_timeout_sec,
+                autogenerate_session_id=False,
                 settings=self._query_settings(),
             )
         if self._analytics_client is None:
@@ -418,6 +419,7 @@ class ClickHouseRepository:
                 database=self._settings.ch_database,
                 connect_timeout=self._settings.ch_query_timeout_sec,
                 send_receive_timeout=self._settings.ch_query_timeout_sec,
+                autogenerate_session_id=False,
                 settings=self._query_settings(),
             )
 

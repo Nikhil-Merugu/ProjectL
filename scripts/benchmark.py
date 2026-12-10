@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 import numpy as np
@@ -24,7 +24,7 @@ from adquant.bidding.features import FrozenFeatureBatch
 from adquant.bidding.guardrails import apply_guardrails
 from adquant.bidding.models import PolicyConfig
 from adquant.bidding.policy import evaluate_policy
-from adquant.config import Settings, get_settings
+from adquant.config import Settings, get_settings, run_async
 from adquant.db.clickhouse import ClickHouseRepository
 from adquant.db.postgres import PostgresRepository
 from adquant.simulator.entities import build_entity_universe
@@ -641,7 +641,7 @@ async def _measure_tier_b(
         conc_rps_list: list[float] = []
         conc_ask_ms: list[float] = []
         conc_ask_rps_list: list[float] = []
-        insert_rows_per_sec = 0.0
+        ins_rows_per_sec_list: list[float] = []
 
         eu = await ch.read_entity_universe_arrays(sid)
         sample_cid = str(eu.campaign_ids[0])
@@ -689,7 +689,7 @@ async def _measure_tier_b(
                 eval_res = evaluate_policy(batch, v1)
                 tc1 = time.perf_counter()
 
-                run_id = UUID(int=1000 + it)
+                run_id = uuid4()
                 ti0 = time.perf_counter()
                 rows = [rec.to_db_row(run_id=run_id, is_dry_run=True) for rec in eval_res.records]
                 await ch.insert_bid_decisions(run_id, rows)
@@ -706,7 +706,7 @@ async def _measure_tier_b(
                     },
                 )
                 ta1 = time.perf_counter()
-                assert r_api.status_code == 200
+                assert r_api.status_code == 200, f"HTTP {r_api.status_code}: {r_api.text[:500]}"
 
                 tc_r0 = time.perf_counter()
                 r_reads = await asyncio.gather(
@@ -752,7 +752,7 @@ async def _measure_tier_b(
                     comp_ms.append((tc1 - tc0) * 1000.0)
                     ins_dur = (ti1 - ti0) * 1000.0
                     ins_ms.append(ins_dur)
-                    insert_rows_per_sec = len(rows) / (ins_dur / 1000.0)
+                    ins_rows_per_sec_list.append(len(rows) / (ins_dur / 1000.0))
                     api_run_ms.append((ta1 - ta0) * 1000.0)
                     batch_dur = (tc_r1 - tc_r0) * 1000.0
                     conc_read_ms.append(batch_dur / 10.0)
@@ -776,7 +776,7 @@ async def _measure_tier_b(
             policy_compute_p95_ms=c_p95,
             ch_insert_p50_ms=i_p50,
             ch_insert_p95_ms=i_p95,
-            ch_insert_rows_per_sec=round(insert_rows_per_sec, 1),
+            ch_insert_rows_per_sec=round(float(np.median(ins_rows_per_sec_list)), 1),
             api_bidding_50k_p50_ms=a_p50,
             api_bidding_50k_p95_ms=a_p95,
             api_concurrent_read_p50_ms=cr_p50,
@@ -1097,7 +1097,7 @@ def main(argv: list[str] | None = None) -> int:
                 flush=True,
             )
 
-    tier_b = asyncio.run(
+    tier_b = run_async(
         _measure_tier_b(warmup=args.warmup, repetitions=args.repeats, settings=get_settings())
     )
     print(

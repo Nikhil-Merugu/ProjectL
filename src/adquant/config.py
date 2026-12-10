@@ -1,5 +1,10 @@
+import asyncio
+import selectors
+import sys
+from collections.abc import Coroutine
 from functools import lru_cache
-from typing import Literal
+from pathlib import Path
+from typing import Any, Literal
 
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -67,6 +72,29 @@ class Settings(BaseSettings):
         ):
             raise ValueError("remote_auth_token is required when mode='remote'")
         return self
+
+
+def run_async[T](coro: Coroutine[Any, Any, T]) -> T:
+    """Run an async coroutine using SelectorEventLoop on Windows for psycopg compatibility."""
+    if sys.platform == "win32":
+        return asyncio.run(
+            coro,
+            loop_factory=lambda: asyncio.SelectorEventLoop(selectors.SelectSelector()),
+        )
+    return asyncio.run(coro)
+
+
+def resolve_project_dir(folder: str) -> Path:
+    """Resolve top-level repo asset directories across editable and container installs."""
+    resolved = Path(__file__).resolve()
+    candidates: list[Path] = []
+    if len(resolved.parents) > 2:
+        candidates.append(resolved.parents[2] / folder)
+    candidates.extend([Path.cwd() / folder, Path("/app") / folder])
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+    return candidates[0]
 
 
 @lru_cache(maxsize=1)

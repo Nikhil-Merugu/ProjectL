@@ -33,7 +33,7 @@ from adquant.agent.schema_mapper import propose_column_mapping
 from adquant.bidding.dry_run import compare_existing_dry_runs, run_dry_run
 from adquant.bidding.engine import BiddingRunRequest, BiddingRunResult, run_bidding
 from adquant.bidding.models import DryRunDiffReport, DryRunRequest
-from adquant.config import Settings, get_settings
+from adquant.config import Settings, get_settings, resolve_project_dir
 from adquant.db.clickhouse import ClickHouseRepository
 from adquant.db.local_session import resolve_pg_ch
 from adquant.db.postgres import PostgresRepository
@@ -511,8 +511,7 @@ def create_app(
         return rep_bytes, rep_name, econ_bytes, econ_name, meta
 
     def _resolve_example_bytes() -> tuple[bytes, bytes]:
-        repo_root = Path(__file__).resolve().parents[3]
-        ex_dir = repo_root / "examples"
+        ex_dir = resolve_project_dir("examples")
         str_path = ex_dir / "amazon_search_term_report.csv"
         econ_path = ex_dir / "sku_unit_economics.csv"
         if not str_path.is_file() or not econ_path.is_file():

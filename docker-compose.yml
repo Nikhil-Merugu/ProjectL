@@ -40,6 +40,7 @@ services:
       start_period: 10s
 
   migrate:
+    image: adquant:local
     build:
       context: .
       dockerfile: Dockerfile
@@ -61,10 +62,11 @@ services:
         condition: service_healthy
 
   api:
+    image: adquant:local
     build:
       context: .
       dockerfile: Dockerfile
-    command: ["uvicorn", "adquant.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    command: ["uvicorn", "adquant.api.main:app", "--host", "0.0.0.0", "--port", "8003"]
     restart: unless-stopped
     environment:
       ADQUANT_MODE: ${ADQUANT_MODE:-local}
@@ -80,21 +82,22 @@ services:
       ADQUANT_CH_ANALYTICS_USER: adquant_ch_analytics_ro
       ADQUANT_CH_ANALYTICS_PASSWORD: adquant_ch_analytics_ro
       ADQUANT_API_HOST: "0.0.0.0"
-      ADQUANT_API_PORT: "8000"
+      ADQUANT_API_PORT: "8003"
       ADQUANT_REMOTE_AUTH_TOKEN: ${ADQUANT_REMOTE_AUTH_TOKEN:-}
     ports:
-      - "127.0.0.1:${ADQUANT_API_PORT:-8000}:8000"
+      - "127.0.0.1:${ADQUAOT_APIP33RT:-8003}:8003"
     depends_on:
       migrate:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready').read()\""]
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8003/health/ready').read()\""]
       interval: 10s
       timeout: 5s
       retries: 6
       start_period: 10s
 
   mcp:
+    image: adquant:local
     build:
       context: .
       dockerfile: Dockerfile

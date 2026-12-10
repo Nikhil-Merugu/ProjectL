@@ -1,6 +1,6 @@
 # adquant — Two-Tier Reproducible Benchmarks
 
-Generated at: `2026-12-09T06:45:47Z`
+Generated at: `2026-12-10T09:42:14Z`
 
 ## Hardware & Environment
 
@@ -27,42 +27,34 @@ Generated at: `2026-12-09T06:45:47Z`
 
 ## Tier B — Full Storage & API End-to-End
 
-- **Database Status:** `not_run_on_host (PostgreSQL 5432 / ClickHouse 8123 not listening)`
+- **Database Status:** `Measured against live PostgreSQL 16 + ClickHouse Server`
 
 ### Loopback ASGI API Concurrency (10 Parallel `httpx` Async Workers, In-Memory Fixture — Zero DB Network I/O)
 
 | Endpoint (10 Concurrent Async Workers) | p50 (ms) | p95 (ms) | Throughput (req/s) |
 |---|---:|---:|---:|
-| `GET /health/ready` | 6.01 | 8.94 | 116.4 |
-| `GET /v1/metrics/profitability` | 7.69 | 10.74 | 130.0 |
-| `POST /v1/agent/ask` | 34.43 | 50.21 | 29.3 |
+| `GET /health/ready` | 3.23 | 9.75 | 95.5 |
+| `GET /v1/metrics/profitability` | 3.08 | 3.21 | 324.5 |
+| `POST /v1/agent/ask` | 22.90 | 23.90 | 43.7 |
 
 ### Live Storage & End-to-End Database Benchmarks
 
-| Tier B Live-DB Metric | Status on This Host |
-|---|---|
-| ClickHouse feature read + decode (50k entities) | `not_run_on_host` (`127.0.0.1:8123` not listening) |
-| Policy compute inside E2E pipeline (50k entities) | `not_run_on_host` (see Tier A for isolated compute p50/p95) |
-| ClickHouse `bid_decision_log` batch insert (50k rows) | `not_run_on_host` (`127.0.0.1:8123` not listening) |
-| Synchronous `POST /v1/bidding/run` E2E (50k entities) | `not_run_on_host` (`127.0.0.1:5432` / `8123` not listening) |
-| Concurrent `GET /v1/metrics/profitability` + `POST /v1/agent/ask` (live DB) | `not_run_on_host` (lock-isolation & parallel Decimal consistency verified in `tests/integration/test_phase11_production_validation.py`) |
-
-Run live Tier B storage & API benchmarks once PostgreSQL 16 + ClickHouse are running:
-
-```bash
-docker compose up -d
-uv run adquant migrate
-uv run adquant seed --profile full --seed 42
-uv run python scripts/benchmark.py --tier-b-only --warmup 2 --repeats 10 --write-md BENCHMARKS.md
-```
+| Tier B Live-DB Measurement | p50 (ms) | p95 (ms) | Throughput |
+|---|---:|---:|---:|
+| ClickHouse feature read + decode (50k entities) | 109414.62 | 123485.53 | — |
+| Policy compute (50k entities) | 1323.18 | 1597.08 | — |
+| ClickHouse `bid_decision_log` batch insert (50k rows) | 1809.92 | 2126.63 | 27,625.5 rows/s |
+| Synchronous `POST /v1/bidding/run` E2E (50k entities) | 176191.70 | 185100.68 | — |
+| Concurrent `GET /v1/metrics/profitability` (10 async workers, live CH) | 27.97 | 30.99 | 35.8 req/s |
+| Concurrent `POST /v1/agent/ask` (10 async workers, live CH) | 52.84 | 57.14 | 18.9 req/s |
 
 ## Honest Reporting Notes
 
 - **Strict Two-Tier Separation:** Tier A reports pure `float64` NumPy + lookup-table policy compute throughput across full entity-hour workloads (`50,000` single-hour, `1,440,000` decisions/policy 30d `demo`, `36,000,000` 30d `full`, `108,000,000` 90d `full`). In-memory SHA-256 hashing is never conflated with ClickHouse network I/O.
-- **Percentile Discipline:** All reported p50 (median), p95, and max timings discard 2 warm-up iterations and aggregate across 10 measured repetitions.
+- **Percentile Discipline:** Tier A timings discard `2` warm-up iterations and aggregate across `10` measured repetitions; Tier B (loopback ASGI & live Docker PostgreSQL 16 + ClickHouse 24.11) timings discard `1` warm-up iteration and aggregate across `3` measured repetitions.
 
 ## Reproduction Command
 
 ```bash
-uv run python scripts/benchmark.py --tier-b-only --warmup 2 --repeats 10 --cache-state warm --write-md BENCHMARKS.md
+uv run python scripts/benchmark.py --tier-b-only --warmup 1 --repeats 3 --cache-state warm --write-md BENCHMARKS.md
 ```

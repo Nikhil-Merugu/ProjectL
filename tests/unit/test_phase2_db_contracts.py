@@ -17,7 +17,7 @@ from typer.testing import CliRunner
 
 from adquant.api.main import create_app
 from adquant.cli import app as cli_app
-from adquant.config import Settings
+from adquant.config import Settings, resolve_project_dir
 from adquant.db.clickhouse import ClickHouseRepository
 from adquant.db.migrate import (
     apply_clickhouse_migrations,
@@ -546,3 +546,56 @@ async def test_postgres_acquire_run_lock_idempotency_and_conflict() -> None:
             idempotency_key="k1",
         )
     assert conflict_exc.value.code == ErrorCode.EXECUTION_CONFLICT
+
+
+def test_resolve_project_dir_falls_back_to_cwd_for_non_editable_installs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import adquant.config as cfg_mod
+
+    fake_pkg = tmp_path / ".venv" / "lib" / "python3.12" / "site-packages" / "adquant"
+    fake_pkg.mkdir(parents=True)
+    app_root = tmp_path / "app"
+    (app_root / "migrations").mkdir(parents=True)
+    (app_root / "examples").mkdir(parents=True)
+
+    monkeypatch.setattr(cfg_mod, "__file__", str(fake_pkg / "config.py"))
+    monkeypatch.chdir(app_root)
+
+    assert resolve_project_dir("migrations") == app_root / "migrations"
+    assert resolve_project_dir("examples") == app_root / "examples"
+
+
+def test_apply_postgres_migrations_fails_loudly_when_default_dir_is_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    empty_root = tmp_path / "empty_migrations"
+    (empty_root / "postgres").mkdir(parents=True)
+    monkeypatch.setattr("adquant.db.migrate.default_migrations_root", lambda: empty_root)
+
+    with pytest.raises(AdquantError) as exc:
+        apply_postgres_migrations(Settings())
+    assert exc.value.code == ErrorCode.NOT_FOUND
+
+
+def test_apply_postgres_migrations_grants_runtime_app_privileges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mig_dir = tmp_path / "pg"
+    mig_dir.mkdir()
+    (mig_dir / "001_init.sql").write_text("SELECT 1;", encoding="utf-8")
+
+    executed_sql: list[object] = []
+    fake_cur = MagicMock()
+    fake_cur.__enter__.return_value = fake_cur
+    fake_cur.fetchall.return_value = []
+    fake_cur.execute.side_effect = lambda sql, *args: executed_sql.append(sql)
+
+    fake_conn = MagicMock()
+    fake_conn.__enter__.return_value = fake_conn
+    fake_conn.cursor.return_value = fake_cur
+    monkeypatch.setattr("adquant.db.migrate.psycopg.connect", lambda *_: fake_conn)
+
+    res = apply_postgres_migrations(Settings(), mig_dir)
+    assert res.applied == ["001_init.sql"]
+    assert any("GRANT SELECT, INSERT, UPDATE, DELETE" in str(stmt) for stmt in executed_sql)

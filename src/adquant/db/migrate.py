@@ -1,15 +1,16 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import clickhouse_connect
 import psycopg
 
-from adquant.config import Settings
+from adquant.config import Settings, resolve_project_dir
 from adquant.errors import AdquantError, ErrorCode
 
 
@@ -29,7 +30,7 @@ class MigrationResult:
 
 
 def default_migrations_root() -> Path:
-    return Path(__file__).resolve().parents[3] / "migrations"
+    return resolve_project_dir("migrations")
 
 
 def discover_migrations(directory: Path) -> list[MigrationFile]:
@@ -180,6 +181,13 @@ def apply_postgres_migrations(
 ) -> MigrationResult:
     pg_dir = migrations_dir or (default_migrations_root() / "postgres")
     migrations = discover_migrations(pg_dir)
+    is_default_dir = migrations_dir is None or pg_dir == default_migrations_root() / "postgres"
+    if is_default_dir and not migrations:
+        raise AdquantError(
+            ErrorCode.NOT_FOUND,
+            f"No PostgreSQL SQL migration files found under {pg_dir}",
+            details={"directory": str(pg_dir)},
+        )
     applied: list[str] = []
     skipped: list[str] = []
 
@@ -221,6 +229,23 @@ def apply_postgres_migrations(
                         (mig.version, mig.checksum),
                     )
                 applied.append(mig.version)
+
+            with conn.transaction(), conn.cursor() as cur:
+                cur.execute(
+                    """
+                    DO $$
+                    BEGIN
+                        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'adquant_app') THEN
+                            GRANT USAGE ON SCHEMA public TO adquant_app;
+                            GRANT SELECT, INSERT, UPDATE, DELETE
+                                ON ALL TABLES IN SCHEMA public TO adquant_app;
+                            GRANT USAGE, SELECT
+                                ON ALL SEQUENCES IN SCHEMA public TO adquant_app;
+                        END IF;
+                    END
+                    $$;
+                    """
+                )
     except AdquantError:
         raise
     except psycopg.Error as exc:
@@ -233,12 +258,45 @@ def apply_postgres_migrations(
     return MigrationResult(target="postgres", applied=applied, skipped=skipped)
 
 
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _ensure_clickhouse_runtime_grants(client: Any, database: str) -> None:
+    """Idempotently grant runtime ClickHouse privileges when managed roles exist."""
+    if not _IDENT_RE.match(database):
+        return
+    try:
+        users_res = client.query(
+            "SELECT name FROM system.users WHERE name IN "
+            "('adquant_ch_ingest', 'adquant_ch_analytics_ro')"
+        )
+        present = {str(row[0]) for row in users_res.result_rows}
+        if "adquant_ch_ingest" in present:
+            client.command(
+                f"GRANT SELECT, INSERT, ALTER DELETE ON {database}.* TO adquant_ch_ingest"
+            )
+        if "adquant_ch_analytics_ro" in present:
+            client.command(
+                f"GRANT SELECT ON {database}.* TO adquant_ch_analytics_ro"
+            )
+    except Exception:
+        # Custom non-Docker servers may run with single-user credentials without RBAC.
+        return
+
+
 def apply_clickhouse_migrations(
     settings: Settings,
     migrations_dir: Path | None = None,
 ) -> MigrationResult:
     ch_dir = migrations_dir or (default_migrations_root() / "clickhouse")
     migrations = discover_migrations(ch_dir)
+    is_default_dir = migrations_dir is None or ch_dir == default_migrations_root() / "clickhouse"
+    if is_default_dir and not migrations:
+        raise AdquantError(
+            ErrorCode.NOT_FOUND,
+            f"No ClickHouse SQL migration files found under {ch_dir}",
+            details={"directory": str(ch_dir)},
+        )
     applied: list[str] = []
     skipped: list[str] = []
 
@@ -287,6 +345,8 @@ def apply_clickhouse_migrations(
                 column_names=["version", "checksum", "applied_at"],
             )
             applied.append(mig.version)
+
+        _ensure_clickhouse_runtime_grants(client, settings.ch_database)
     except AdquantError:
         raise
     except Exception as exc:

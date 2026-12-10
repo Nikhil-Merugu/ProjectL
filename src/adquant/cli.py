@@ -1,4 +1,3 @@
-import asyncio
 import json
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -13,7 +12,7 @@ from adquant.agent.models import AgentAskRequest
 from adquant.bidding.dry_run import run_dry_run
 from adquant.bidding.engine import BiddingRunRequest, run_bidding
 from adquant.bidding.models import DryRunRequest
-from adquant.config import get_settings
+from adquant.config import get_settings, run_async
 from adquant.db.migrate import (
     apply_all_migrations,
     apply_clickhouse_migrations,
@@ -77,7 +76,7 @@ def seed(
     """Generate and seal deterministic synthetic warehouse fixtures."""
     settings = get_settings()
     try:
-        result = asyncio.run(
+        result = run_async(
             seed_dataset(
                 settings,
                 profile_name=profile,
@@ -142,7 +141,7 @@ def run_bidding_cmd(
             random_seed=random_seed,
             idempotency_key=idempotency_key,
         )
-        res = asyncio.run(run_bidding(req, settings=settings))
+        res = run_async(run_bidding(req, settings=settings))
     except (AdquantError, ValueError) as exc:
         msg = (
             f"Error [{exc.code.value}]: {exc.message}"
@@ -222,7 +221,7 @@ def dry_run_cmd(
             random_seed=random_seed,
             idempotency_key=idempotency_key,
         )
-        report = asyncio.run(run_dry_run(req, settings=settings))
+        report = run_async(run_dry_run(req, settings=settings))
     except (AdquantError, ValueError) as exc:
         msg = (
             f"Error [{exc.code.value}]: {exc.message}"
@@ -314,7 +313,7 @@ def profitability(
             if end_ts is not None
             else None
         )
-        res = asyncio.run(
+        res = run_async(
             get_campaign_profitability(
                 campaign_id=campaign_id,
                 start_ts=s_utc,
@@ -358,7 +357,7 @@ def explain_bid_cmd(
         decision_hour if decision_hour.tzinfo is not None else decision_hour.replace(tzinfo=UTC)
     )
     try:
-        res = asyncio.run(
+        res = run_async(
             explain_bid(
                 sku_id=sku_id,
                 search_term=search_term,
@@ -421,7 +420,7 @@ def anomalies(
             if end_ts is not None
             else None
         )
-        res = asyncio.run(
+        res = run_async(
             detect_spend_anomalies(
                 campaign_id=campaign_id,
                 start_ts=s_utc,
@@ -476,7 +475,7 @@ def _run_import_tabular(
         econ_name = (
             economics_path.name if economics_path is not None else "sku_unit_economics.csv"
         )
-        res = asyncio.run(
+        res = run_async(
             import_tabular_snapshot(
                 report_bytes=report_path.read_bytes(),
                 report_filename=report_path.name,
@@ -611,7 +610,7 @@ def export_bulksheet_cmd(
         resolved_fmt = "xlsx"
 
     try:
-        payload, count = asyncio.run(
+        payload, count = run_async(
             export_run_bulksheet_bytes(
                 parsed_run,
                 output_format=resolved_fmt,
@@ -682,7 +681,7 @@ def ask(
         raise typer.Exit(code=1)
 
     settings = get_settings()
-    res = asyncio.run(
+    res = run_async(
         investigate_question(
             AgentAskRequest(
                 question=resolved_q,
