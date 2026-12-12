@@ -3,7 +3,8 @@ from __future__ import annotations
 import csv
 import io
 import math
-from datetime import date, datetime
+import re
+from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal
@@ -193,6 +194,9 @@ def read_tabular_records(
     )
 
 
+_EXCEL_SERIAL_RE = re.compile(r"^\d{5}(?:\.0+)?$")
+
+
 def _parse_date(raw: str, *, field_name: str, row_num: int) -> date:
     cleaned = raw.strip()
     if not cleaned:
@@ -200,11 +204,24 @@ def _parse_date(raw: str, *, field_name: str, row_num: int) -> date:
             ErrorCode.INVALID_INPUT,
             f"Empty date in column '{field_name}' at row {row_num}",
         )
-    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%Y/%m/%d", "%d.%m.%Y", "%b %d, %Y", "%d-%b-%Y"):
+    for fmt in (
+        "%Y-%m-%d",
+        "%m/%d/%Y",
+        "%d/%m/%Y",
+        "%Y/%m/%d",
+        "%d.%m.%Y",
+        "%b %d, %Y",
+        "%d-%b-%Y",
+        "%Y%m%d",
+    ):
         try:
             return datetime.strptime(cleaned, fmt).date()
         except ValueError:
             continue
+    if _EXCEL_SERIAL_RE.match(cleaned):
+        serial = int(float(cleaned))
+        if 20000 <= serial <= 80000:
+            return date(1899, 12, 30) + timedelta(days=serial)
     try:
         parsed = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
         return parsed.date()

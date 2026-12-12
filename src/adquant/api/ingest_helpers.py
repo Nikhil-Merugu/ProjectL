@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from email.message import Message
 from email.parser import BytesParser
 from typing import Any
@@ -92,36 +92,42 @@ def parse_multipart_upload(
                 f"Invalid column_mapping JSON: {exc}",
             ) from exc
 
-    meta = TabularIngestPayload(
-        search_term_csv=_text_field("search_term_csv"),
-        sku_economics_csv=_text_field("sku_economics_csv"),
-        snapshot_name=_text_field("snapshot_name"),
-        replace=((_text_field("replace") or "true").lower() != "false"),
-        use_examples=((_text_field("use_examples") or "false").lower() == "true"),
-        use_bundled_examples=(
-            (_text_field("use_bundled_examples") or "false").lower() == "true"
-        ),
-        baseline_policy_version=_text_field("baseline_policy_version") or "v1",
-        candidate_policy_version=_text_field("candidate_policy_version") or "v2",
-        random_seed=int(v) if (v := _text_field("random_seed")) else 42,
-        default_price=(Decimal(v) if (v := _text_field("default_price")) else None),
-        default_margin_pct=(
-            Decimal(v) if (v := _text_field("default_margin_pct")) else None
-        ),
-        default_inventory_units=(
-            int(v) if (v := _text_field("default_inventory_units")) else None
-        ),
-        default_avg_daily_sales=(
-            Decimal(v) if (v := _text_field("default_avg_daily_sales")) else None
-        ),
-        default_daily_budget=(
-            Decimal(v) if (v := _text_field("default_daily_budget")) else None
-        ),
-        default_initial_bid=(
-            Decimal(v) if (v := _text_field("default_initial_bid")) else None
-        ),
-        column_mapping=parsed_col_map,
-    )
+    try:
+        meta = TabularIngestPayload(
+            search_term_csv=_text_field("search_term_csv"),
+            sku_economics_csv=_text_field("sku_economics_csv"),
+            snapshot_name=_text_field("snapshot_name"),
+            replace=((_text_field("replace") or "true").lower() != "false"),
+            use_examples=((_text_field("use_examples") or "false").lower() == "true"),
+            use_bundled_examples=(
+                (_text_field("use_bundled_examples") or "false").lower() == "true"
+            ),
+            baseline_policy_version=_text_field("baseline_policy_version") or "v1",
+            candidate_policy_version=_text_field("candidate_policy_version") or "v2",
+            random_seed=int(v) if (v := _text_field("random_seed")) else 42,
+            default_price=(Decimal(v) if (v := _text_field("default_price")) else None),
+            default_margin_pct=(
+                Decimal(v) if (v := _text_field("default_margin_pct")) else None
+            ),
+            default_inventory_units=(
+                int(v) if (v := _text_field("default_inventory_units")) else None
+            ),
+            default_avg_daily_sales=(
+                Decimal(v) if (v := _text_field("default_avg_daily_sales")) else None
+            ),
+            default_daily_budget=(
+                Decimal(v) if (v := _text_field("default_daily_budget")) else None
+            ),
+            default_initial_bid=(
+                Decimal(v) if (v := _text_field("default_initial_bid")) else None
+            ),
+            column_mapping=parsed_col_map,
+        )
+    except (ValueError, InvalidOperation) as exc:
+        raise AdquantError(
+            ErrorCode.INVALID_INPUT,
+            f"Invalid numeric ingest parameter: {exc}",
+        ) from exc
     return rep_bytes, rep_name, econ_bytes, econ_name, meta
 
 

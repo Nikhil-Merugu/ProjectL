@@ -211,6 +211,10 @@ async def seed_dataset(
             "root_seed": root_seed,
             "skus": len(plan.skus),
             "campaigns": len(plan.campaigns),
+            "campaign_names": {
+                str(c.campaign_id): f"{c.sku_id} ({str(c.campaign_id)[:8]})"
+                for c in plan.campaigns
+            },
             "entities": len(plan.entity_rows),
             "thin_entities": profile.thin_entity_count,
             "operational_rows": op_ver.verified_rows,

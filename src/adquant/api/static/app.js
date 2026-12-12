@@ -1,6 +1,39 @@
     function adquantChatApp() {
       const SESSION_STORAGE_KEY = 'adquant_byok_session_v1';
 
+      async function parseJsonResponse(resp, fallbackMsg) {
+        const raw = await resp.text();
+        let data = null;
+        if (raw && raw.trim()) {
+          try {
+            data = JSON.parse(raw);
+          } catch {
+            const snippet = raw.replace(/\s+/g, ' ').trim().slice(0, 180);
+            throw new Error(`${fallbackMsg} (HTTP ${resp.status}): ${snippet}`);
+          }
+        }
+        if (!resp.ok) {
+          const errMsg = data?.message || data?.error?.message || `${fallbackMsg} (HTTP ${resp.status})`;
+          throw new Error(errMsg);
+        }
+        if (data === null) {
+          throw new Error(`${fallbackMsg} (empty response, HTTP ${resp.status})`);
+        }
+        return data;
+      }
+
+      function boundedSnapshotWindow(snap, diffReport) {
+        const rawEnd = snap?.eval_end_ts || diffReport?.end_ts || null;
+        const rawStart = snap?.warmup_start_ts || snap?.eval_start_ts || diffReport?.start_ts || null;
+        if (!rawStart || !rawEnd) return null;
+        const endMs = Date.parse(rawEnd);
+        const startMs = Date.parse(rawStart);
+        if (!Number.isFinite(endMs) || !Number.isFinite(startMs) || startMs >= endMs) return null;
+        const maxWindowMs = 90 * 24 * 60 * 60 * 1000;
+        const boundedStart = new Date(Math.max(startMs, endMs - maxWindowMs)).toISOString();
+        return { startTs: boundedStart, endTs: new Date(endMs).toISOString() };
+      }
+
       function escapeHtml(raw) {
         return String(raw || '')
           .replace(/&/g, '&amp;')
@@ -164,11 +197,11 @@
           try {
             const [pRes, hRes] = await Promise.all([fetch('/v1/agent/providers'), fetch('/health/ready')]);
             if (pRes.ok) {
-              const pData = await pRes.json();
+              const pData = await parseJsonResponse(pRes, 'Failed loading providers');
               if (pData.providers) this.catalog = pData.providers;
             }
             if (hRes.ok) {
-              const hData = await hRes.json();
+              const hData = await parseJsonResponse(hRes, 'Failed checking readiness');
               if (hData.storage_backend) this.storageBackend = hData.storage_backend;
             }
           } catch {}
@@ -203,8 +236,8 @@
                 api_key: this.draft.apiKey.trim(),
               }),
             });
-            const data = await resp.json();
-            if (!resp.ok || !data.valid) {
+            const data = await parseJsonResponse(resp, 'API key verification failed');
+            if (!data.valid) {
               throw new Error(data.message || data?.error?.message || 'API key verification failed');
             }
             this.session = {
@@ -250,13 +283,15 @@
           try {
             const [sRes, rRes] = await Promise.all([fetch('/v1/snapshots'), fetch('/v1/runs')]);
             if (sRes.ok) {
-              this.snapshotsList = await sRes.json();
+              this.snapshotsList = await parseJsonResponse(sRes, 'Failed loading snapshots');
               if (!this.snapshotId && this.snapshotsList.length) {
                 this.snapshotId = this.snapshotsList[0].snapshot_id;
+              }
+              if (this.snapshotId) {
                 this.refreshSnapshotStats();
               }
             }
-            if (rRes.ok) this.runsList = await rRes.json();
+            if (rRes.ok) this.runsList = await parseJsonResponse(rRes, 'Failed loading runs');
           } catch {}
         },
 
@@ -326,8 +361,7 @@
             };
             if (this.session.apiKey) hdrs['X-LLM-API-Key'] = this.session.apiKey;
             const resp = await fetch('/v1/ingest/inspect', { method: 'POST', headers: hdrs, body: fd });
-            const data = await resp.json();
-            if (!resp.ok) throw new Error(data?.error?.message || 'Report inspection failed');
+            const data = await parseJsonResponse(resp, 'Report inspection failed');
 
             const pd = data.proposed_defaults || {};
             this.confirmDefaults = {
@@ -408,8 +442,7 @@
               fd.append('use_bundled_examples', 'true');
             }
             const resp = await fetch('/v1/ingest/confirm-and-run', { method: 'POST', body: fd });
-            const data = await resp.json();
-            if (!resp.ok) throw new Error(data?.error?.message || 'Confirm and run failed');
+            const data = await parseJsonResponse(resp, 'Confirm and run failed');
 
             msgObj.confirmed = true;
             this.snapshotId = data.snapshot.snapshot_id;
@@ -445,8 +478,7 @@
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ use_bundled_examples: true, snapshot_name: 'examples-34d', replace: true }),
             });
-            const data = await resp.json();
-            if (!resp.ok) throw new Error(data?.error?.message || 'Failed loading bundled examples');
+            const data = await parseJsonResponse(resp, 'Failed loading bundled examples');
             this.snapshotId = data.snapshot.snapshot_id;
             this.campaignNamesMap = data.snapshot.campaign_names || {};
             const cKeys = Object.keys(this.campaignNamesMap);
@@ -473,10 +505,13 @@
           this.statusError = false;
           try {
             const resp = await fetch('/v1/ingest/demo', { method: 'POST' });
-            const data = await resp.json();
-            if (!resp.ok) throw new Error(data?.error?.message || 'Failed seeding demo');
+            const data = await parseJsonResponse(resp, 'Failed seeding demo');
             this.snapshotId = data.snapshot_id;
+            this.diffReport = null;
+            this.activeRunId = '';
+            this.decisions = [];
             await this.refreshLists();
+            this.refreshSnapshotStats();
             this.statusBanner = `Seeded deterministic demo snapshot (${data.entity_count} entities).`;
           } catch (e) {
             this.statusError = true;
@@ -496,8 +531,7 @@
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ baseline_policy_version: 'v1', candidate_policy_version: 'v2', snapshot_id: this.snapshotId, random_seed: 42 }),
             });
-            const data = await resp.json();
-            if (!resp.ok) throw new Error(data?.error?.message || 'Replay failed');
+            const data = await parseJsonResponse(resp, 'Replay failed');
             this.diffReport = data;
             this.activeRunId = data.candidate_run_id;
             await Promise.all([this.loadDecisions(data.candidate_run_id), this.refreshLists()]);
@@ -521,8 +555,7 @@
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ decision_hour: hourIso, policy_version: 'v2', snapshot_id: this.snapshotId, random_seed: 42 }),
             });
-            const data = await resp.json();
-            if (!resp.ok) throw new Error(data?.error?.message || 'Bidding run failed');
+            const data = await parseJsonResponse(resp, 'Bidding run failed');
             this.activeRunId = data.run_id;
             await Promise.all([this.loadDecisions(data.run_id), this.refreshLists()]);
           } catch (e) {
@@ -540,7 +573,7 @@
           if (this.termFilter.trim()) params.set('search_term', this.termFilter.trim());
           const resp = await fetch(`/v1/runs/${runId}/decisions?${params.toString()}`);
           if (resp.ok) {
-            const body = await resp.json();
+            const body = await parseJsonResponse(resp, 'Failed loading bid decisions');
             this.decisions = body.items || [];
           }
         },
@@ -553,30 +586,27 @@
             const snap = this.snapshotsList.find(s => s.snapshot_id === this.snapshotId);
             const q = new URLSearchParams({ campaign_id: this.selectedCampaignId });
             if (this.snapshotId) q.set('snapshot_id', this.snapshotId);
-            const startTs = snap?.eval_start_ts || this.diffReport?.eval_start_ts;
-            const endTs = snap?.eval_end_ts || this.diffReport?.eval_end_ts;
-            if (startTs && endTs) {
-              q.set('start_ts', startTs);
-              q.set('end_ts', endTs);
+            const win = boundedSnapshotWindow(snap, this.diffReport);
+            if (win) {
+              q.set('start_ts', win.startTs);
+              q.set('end_ts', win.endTs);
             }
             const [pRes, aRes] = await Promise.all([
               fetch(`/v1/metrics/profitability?${q.toString()}`),
               fetch(`/v1/metrics/anomalies?${q.toString()}`),
             ]);
-            if (pRes.ok) {
-              this.profitabilityResult = await pRes.json();
-            } else {
-              const err = await pRes.json().catch(() => ({}));
+            try {
+              this.profitabilityResult = await parseJsonResponse(pRes, 'Profitability query failed');
+            } catch (err) {
               this.statusError = true;
-              this.statusBanner = err?.error?.message || `Profitability query failed (HTTP ${pRes.status})`;
+              this.statusBanner = err.message;
             }
-            if (aRes.ok) {
-              this.anomalyResult = await aRes.json();
-            } else {
-              const err = await aRes.json().catch(() => ({}));
+            try {
+              this.anomalyResult = await parseJsonResponse(aRes, 'Anomaly query failed');
+            } catch (err) {
               if (!this.statusBanner) {
                 this.statusError = true;
-                this.statusBanner = err?.error?.message || `Anomaly query failed (HTTP ${aRes.status})`;
+                this.statusBanner = err.message;
               }
             }
           } catch (e) {
@@ -587,14 +617,30 @@
           }
         },
 
-        inspectDecisionFromDiff(diffRow, runId) {
+        async inspectDecisionFromDiff(diffRow, runId) {
           const match = this.decisions.find(d => d.campaign_id === diffRow.campaign_id && d.search_term === diffRow.search_term && d.decision_hour === diffRow.decision_hour);
           if (match) {
             this.selectedDecision = match;
-          } else {
-            this.loadDecisions(runId);
-            this.workspaceView = 'bids';
+            return;
           }
+          try {
+            const params = new URLSearchParams({
+              campaign_id: diffRow.campaign_id,
+              search_term: diffRow.search_term,
+              limit: '500',
+            });
+            const resp = await fetch(`/v1/runs/${runId}/decisions?${params.toString()}`);
+            const body = await parseJsonResponse(resp, 'Failed loading bid decision');
+            const found = (body.items || []).find(
+              d => d.campaign_id === diffRow.campaign_id && d.search_term === diffRow.search_term && d.decision_hour === diffRow.decision_hour
+            );
+            if (found) {
+              this.selectedDecision = found;
+              return;
+            }
+          } catch {}
+          await this.loadDecisions(runId);
+          this.workspaceView = 'bids';
         },
 
         async loadCalibration() {
@@ -604,11 +650,7 @@
           try {
             const q = new URLSearchParams({ snapshot_id: this.snapshotId, split_ratio: '0.7' });
             const res = await fetch(`/v1/metrics/calibration?${q.toString()}`);
-            if (!res.ok) {
-              const err = await res.json().catch(() => ({}));
-              throw new Error(err?.error?.message || `Calibration failed (HTTP ${res.status})`);
-            }
-            this.calibrationReport = await res.json();
+            this.calibrationReport = await parseJsonResponse(res, 'Calibration failed');
           } catch (e) {
             this.statusError = true;
             this.statusBanner = e.message;
@@ -623,16 +665,28 @@
             this.agentPrompt = 'Prove your CVR estimates actually beat raw orders/clicks on out-of-sample holdout data';
           } else if (kind === 'explain_top_cut') {
             this.agentPrompt = 'Explain the top bid change and guardrail stage trace';
-            const row = this.decisions?.[0];
+            const topDiv = this.diffReport?.top_divergences?.[0];
+            const row = topDiv || this.decisions?.[0];
             if (row) {
-              extra = { sku_id: row.sku_id, search_term: row.search_term, decision_hour: row.decision_hour, campaign_id: row.campaign_id, run_id: this.activeRunId || null };
+              extra = {
+                sku_id: row.sku_id,
+                search_term: row.search_term,
+                decision_hour: row.decision_hour,
+                campaign_id: row.campaign_id,
+                run_id: (topDiv ? this.diffReport?.candidate_run_id : this.activeRunId) || null,
+              };
             }
           } else if (kind === 'anomalies') {
             this.agentPrompt = 'Why did spend spike on this campaign and what audit reasons were active?';
           } else if (kind === 'ambiguous') {
             this.agentPrompt = 'Explain why bid changed without campaign scope';
-            const row = this.decisions?.[0];
-            extra = { campaign_id: null, sku_id: row?.sku_id || 'SKU-GRINDER-PRO', search_term: row?.search_term || 'espresso burr grinder', decision_hour: row?.decision_hour || '2026-06-01T00:00:00Z', run_id: null };
+            const row = this.decisions?.[0] || this.diffReport?.top_divergences?.[0];
+            if (!row) {
+              this.statusError = true;
+              this.statusBanner = 'Load or run a report first so a real SKU, search term, and decision hour are available to test ambiguity.';
+              return;
+            }
+            extra = { campaign_id: null, sku_id: row.sku_id, search_term: row.search_term, decision_hour: row.decision_hour, run_id: null };
           }
           await this.submitChatTurn(extra);
         },
@@ -647,6 +701,8 @@
           this.statusError = false;
 
           try {
+            const snap = this.snapshotsList.find(s => s.snapshot_id === this.snapshotId);
+            const win = boundedSnapshotWindow(snap, this.diffReport);
             const payload = {
               question: q,
               snapshot_id: this.snapshotId || null,
@@ -654,6 +710,8 @@
               sku_id: overrideCtx.sku_id || null,
               search_term: overrideCtx.search_term || null,
               decision_hour: overrideCtx.decision_hour || null,
+              start_ts: overrideCtx.start_ts || (win ? win.startTs : null),
+              end_ts: overrideCtx.end_ts || (win ? win.endTs : null),
               baseline_run_id: this.diffReport?.baseline_run_id || null,
               candidate_run_id: this.diffReport?.candidate_run_id || null,
               run_id: overrideCtx.hasOwnProperty('run_id') ? overrideCtx.run_id : (this.activeRunId || null),
@@ -671,8 +729,7 @@
               headers,
               body: JSON.stringify(payload),
             });
-            const data = await resp.json();
-            if (!resp.ok) throw new Error(data?.error?.message || 'Agent request failed');
+            const data = await parseJsonResponse(resp, 'Agent request failed');
             this.pushChat({
               role: 'assistant',
               metaLabel: `${data.provider}${data.model ? ' / ' + data.model : ''} (${data.execution_mode})`,
@@ -680,6 +737,7 @@
               toolTraces: data.tool_traces || [],
               citedDollars: data.cited_currency_amounts || [],
               citedReasons: data.cited_reason_codes || [],
+              limitationFlags: data.refusal_or_limitation_flags || [],
               groundingGateTriggered: Boolean(data.grounding_gate_triggered),
             });
           } catch (e) {

@@ -336,6 +336,11 @@
                   </template>
                 </div>
 
+                <template x-if="(msg.limitationFlags || []).filter(f => f.startsWith('provider_fallback:')).length">
+                  <div class="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-mono text-amber-900"
+                       x-text="'LLM Fallback Notice: ' + (msg.limitationFlags || []).filter(f => f.startsWith('provider_fallback:')).join(' | ')"></div>
+                </template>
+
                 <!-- Formatted Markdown Answer Text -->
                 <template x-if="msg.text">
                   <div class="adq-prose text-sm text-slate-700 leading-relaxed" x-html="formatMessageHtml(msg.text)"></div>
@@ -963,7 +968,7 @@
       </div>
 
       <div class="grid grid-cols-2 gap-3 text-xs font-mono">
-        <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200"><div class="text-slate-500 font-sans">alpha0 / beta0</div><div class="text-slate-900 font-semibold mt-1" x-text="Number(selectedDecision?.alpha0||0).toFixed(4) + ' / ' + Number(selectedDecision?.beta0||0).toFixed(4)"></div></div>
+        <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200"><div class="text-slate-500 font-sans">alpha0 / beta0</div><div class="text-slate-900 font-semibold mt-1" x-text="Number(selectedDecision?.prior_alpha0 ?? selectedDecision?.alpha0 ?? 0).toFixed(4) + ' / ' + Number(selectedDecision?.prior_beta0 ?? selectedDecision?.beta0 ?? 0).toFixed(4)"></div></div>
         <div class="p-3.5 rounded-xl bg-emerald-50/60 border border-emerald-200"><div class="text-emerald-800 font-sans">selected_cvr</div><div class="text-emerald-700 font-bold mt-1" x-text="Number(selectedDecision?.selected_cvr||0).toFixed(6)"></div></div>
         <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200"><div class="text-slate-500 font-sans">AOV &amp; Margin</div><div class="text-slate-900 font-semibold mt-1" x-text="fmtCents(selectedDecision?.aov_cents) + ' (' + selectedDecision?.aov_source + ') • ' + (Number(selectedDecision?.margin_fraction||0)*100).toFixed(1) + '%'"></div></div>
         <div class="p-3.5 rounded-xl bg-indigo-50/60 border border-indigo-200"><div class="text-indigo-800 font-sans">Pre-Round / Final Bid</div><div class="text-indigo-700 font-bold mt-1" x-text="Number(selectedDecision?.pre_round_bid_cents||0).toFixed(3) + 'c → ' + (selectedDecision?.final_bid_cents ?? 'None') + 'c'"></div></div>
@@ -972,10 +977,10 @@
       <div class="space-y-2 text-xs">
         <div class="font-semibold text-slate-800">Ordered Guardrail Stage Transitions</div>
         <div class="p-4 rounded-xl bg-slate-50 border border-slate-200 font-mono space-y-2 text-slate-700">
-          <div>1. Inventory: <span class="font-semibold text-slate-900" x-text="Number(selectedDecision?.inv_before_bid_cents||0).toFixed(2) + 'c → ' + Number(selectedDecision?.inv_after_bid_cents||0).toFixed(2) + 'c'"></span></div>
-          <div>2. Budget Breaker: <span class="font-semibold text-slate-900" x-text="Number(selectedDecision?.budget_before_bid_cents||0).toFixed(2) + 'c → ' + Number(selectedDecision?.budget_after_bid_cents||0).toFixed(2) + 'c'"></span></div>
-          <div>3. +/-20% Delta Cap: <span class="font-semibold text-slate-900" x-text="Number(selectedDecision?.delta_before_bid_cents||0).toFixed(2) + 'c → ' + Number(selectedDecision?.delta_after_bid_cents||0).toFixed(2) + 'c'"></span></div>
-          <div>4. Bounds [10, 500]: <span class="font-semibold text-slate-900" x-text="Number(selectedDecision?.bounds_before_bid_cents||0).toFixed(2) + 'c → ' + Number(selectedDecision?.bounds_after_bid_cents||0).toFixed(2) + 'c'"></span></div>
+          <div>1. Inventory: <span class="font-semibold text-slate-900" x-text="Number(selectedDecision?.inventory_before_cents ?? selectedDecision?.inv_before_bid_cents ?? 0).toFixed(2) + 'c → ' + Number(selectedDecision?.inventory_after_cents ?? selectedDecision?.inv_after_bid_cents ?? 0).toFixed(2) + 'c'"></span></div>
+          <div>2. Budget Breaker: <span class="font-semibold text-slate-900" x-text="Number(selectedDecision?.budget_before_cents ?? selectedDecision?.budget_before_bid_cents ?? 0).toFixed(2) + 'c → ' + Number(selectedDecision?.budget_after_cents ?? selectedDecision?.budget_after_bid_cents ?? 0).toFixed(2) + 'c'"></span></div>
+          <div>3. +/-20% Delta Cap: <span class="font-semibold text-slate-900" x-text="Number(selectedDecision?.delta_before_cents ?? selectedDecision?.delta_before_bid_cents ?? 0).toFixed(2) + 'c → ' + Number(selectedDecision?.delta_after_cents ?? selectedDecision?.delta_after_bid_cents ?? 0).toFixed(2) + 'c'"></span></div>
+          <div>4. Bounds [10, 500]: <span class="font-semibold text-slate-900" x-text="Number(selectedDecision?.bounds_before_cents ?? selectedDecision?.bounds_before_bid_cents ?? 0).toFixed(2) + 'c → ' + Number(selectedDecision?.bounds_after_cents ?? selectedDecision?.bounds_after_bid_cents ?? 0).toFixed(2) + 'c'"></span></div>
         </div>
         <div class="text-xs font-mono text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2" x-show="(selectedDecision?.bypassed_constraints||[]).length" x-text="'Bypassed: ' + (selectedDecision?.bypassed_constraints||[]).join(', ')"></div>
       </div>

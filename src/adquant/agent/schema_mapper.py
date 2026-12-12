@@ -461,6 +461,17 @@ def _strip_json_fences(raw_text: str) -> str:
     return txt
 
 
+def _extract_json_object_text(raw_text: str) -> str:
+    txt = _strip_json_fences(raw_text)
+    if txt.startswith("{") and txt.endswith("}"):
+        return txt
+    start = txt.find("{")
+    end = txt.rfind("}")
+    if start != -1 and end > start:
+        return txt[start : end + 1]
+    return txt
+
+
 async def _propose_via_llm(
     *,
     preview: TabularPreviewResult,
@@ -506,7 +517,7 @@ async def _propose_via_llm(
             mcp_tools=[],
         )
 
-    parsed = json.loads(_strip_json_fences(turn.text))
+    parsed = json.loads(_extract_json_object_text(turn.text))
     if not isinstance(parsed, dict):
         raise ValueError("LLM schema mapper did not return a JSON object")
 
@@ -654,6 +665,11 @@ async def propose_column_mapping(
         sample_rows=preview.sample_rows,
         headers=preview.headers,
     )
+    if curr_sym in {"€", "£"}:
+        extra_warnings.append(
+            f"Detected non-USD currency symbol '{curr_sym}'; "
+            "report ingestion currently supports USD currency expressions only."
+        )
     simple = {k: str(v.source_column) for k, v in checked.items() if v.source_column}
     all_warnings = list(dict.fromkeys([*extra_warnings, *val_warnings]))
 

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import logging
 import os
 import socket
 import tempfile
@@ -107,6 +109,7 @@ class LocalSessionStore:
     def __init__(self, session_path: Path | None = None) -> None:
         self._lock = threading.RLock()
         self._session_path = session_path
+        self._loaded = session_path is None
         self.skus: dict[str, SkuRecord] = {}
         self.campaigns: dict[UUID, CampaignRecord] = {}
         self.policies: dict[str, PolicyRecord] = _default_policies()
@@ -119,8 +122,22 @@ class LocalSessionStore:
         self.decisions: dict[UUID, list[BidDecisionRow]] = {}
         self.replay_reports: dict[UUID, ReplayReportRow] = {}
 
-        if session_path is not None and session_path.is_file():
-            self._load_unlocked(session_path)
+    def ensure_loaded(self) -> None:
+        if self._loaded:
+            return
+        with self._lock:
+            if self._loaded:
+                return
+            self._loaded = True
+            if self._session_path is not None and self._session_path.is_file():
+                try:
+                    self._load_unlocked(self._session_path)
+                except Exception as exc:
+                    logging.getLogger("adquant.local_session").warning(
+                        "Failed to load local session file '%s' (%s); starting fresh.",
+                        self._session_path,
+                        exc.__class__.__name__,
+                    )
 
     def _load_unlocked(self, path: Path) -> None:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -164,6 +181,7 @@ class LocalSessionStore:
     def persist(self) -> None:
         if self._session_path is None:
             return
+        self.ensure_loaded()
         with self._lock:
             total_bulk_rows = (
                 sum(len(v) for v in self.operational_snapshots.values())
@@ -208,13 +226,18 @@ class LocalSessionStore:
                     str(k): v.model_dump(mode="json") for k, v in self.replay_reports.items()
                 },
             }
+            encoded = json.dumps(payload)
+            if len(encoded) > 50_000_000:
+                return
+            tmp_path = self._session_path.with_suffix(self._session_path.suffix + ".tmp")
             try:
                 self._session_path.parent.mkdir(parents=True, exist_ok=True)
-                tmp_path = self._session_path.with_suffix(self._session_path.suffix + ".tmp")
-                tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+                tmp_path.write_text(encoded, encoding="utf-8")
                 tmp_path.replace(self._session_path)
             except OSError:
                 # Serverless runtimes (e.g. Vercel /var/task) may mount CWD read-only.
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
                 return
 
 
@@ -252,6 +275,7 @@ class LocalSessionPostgresRepository:
         self._store = store
 
     async def open(self) -> None:
+        self._store.ensure_loaded()
         return None
 
     async def close(self) -> None:
@@ -335,6 +359,7 @@ class LocalSessionPostgresRepository:
             return rec
 
     async def get_policy(self, version: str) -> PolicyRecord:
+        self._store.ensure_loaded()
         with self._store._lock:
             rec = self._store.policies.get(version)
             if rec is None:
@@ -394,22 +419,25 @@ class LocalSessionPostgresRepository:
             return upd
 
     async def find_snapshot(self, snapshot_id: UUID) -> SnapshotRecord | None:
+        self._store.ensure_loaded()
         with self._store._lock:
             return self._store.snapshots.get(snapshot_id)
 
     async def delete_snapshot(self, snapshot_id: UUID) -> None:
+        self._store.ensure_loaded()
         with self._store._lock:
-            for r in self._store.runs.values():
-                if r.snapshot_id == snapshot_id:
-                    raise AdquantError(
-                        ErrorCode.EXECUTION_CONFLICT,
-                        f"Cannot replace snapshot '{snapshot_id}' because runs reference it",
-                        details={"snapshot_id": str(snapshot_id)},
-                    )
+            doomed_runs = [
+                rid for rid, r in self._store.runs.items() if r.snapshot_id == snapshot_id
+            ]
+            for rid in doomed_runs:
+                self._store.runs.pop(rid, None)
+                self._store.decisions.pop(rid, None)
+                self._store.replay_reports.pop(rid, None)
             self._store.snapshots.pop(snapshot_id, None)
             self._store.persist()
 
     async def get_snapshot(self, snapshot_id: UUID) -> SnapshotRecord:
+        self._store.ensure_loaded()
         with self._store._lock:
             rec = self._store.snapshots.get(snapshot_id)
             if rec is None:
@@ -419,6 +447,7 @@ class LocalSessionPostgresRepository:
             return rec
 
     async def get_latest_sealed_snapshot(self) -> SnapshotRecord:
+        self._store.ensure_loaded()
         with self._store._lock:
             sealed = [s for s in self._store.snapshots.values() if s.status == "sealed"]
             if not sealed:
@@ -579,6 +608,7 @@ class LocalSessionPostgresRepository:
             return upd
 
     async def get_run(self, run_id: UUID) -> RunRecord:
+        self._store.ensure_loaded()
         with self._store._lock:
             rec = self._store.runs.get(run_id)
             if rec is None:
@@ -586,6 +616,7 @@ class LocalSessionPostgresRepository:
             return rec
 
     async def list_snapshots(self, *, limit: int = 50) -> list[SnapshotRecord]:
+        self._store.ensure_loaded()
         with self._store._lock:
             snaps = sorted(
                 self._store.snapshots.values(),
@@ -595,6 +626,7 @@ class LocalSessionPostgresRepository:
             return snaps[:limit]
 
     async def list_runs(self, *, limit: int = 100) -> list[RunRecord]:
+        self._store.ensure_loaded()
         with self._store._lock:
             runs = sorted(
                 self._store.runs.values(),
@@ -613,6 +645,7 @@ class LocalSessionClickHouseRepository:
         self._store = store
 
     def open(self) -> None:
+        self._store.ensure_loaded()
         return None
 
     def close(self) -> None:

@@ -184,7 +184,19 @@ def parse_openai_compat_response(data: dict[str, Any]) -> ProviderTurnResult:
     for tc in raw_calls:
         fn = tc.get("function") or {}
         raw_args = fn.get("arguments") or "{}"
-        parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+        if isinstance(raw_args, str):
+            try:
+                parsed_args = json.loads(raw_args)
+            except json.JSONDecodeError as exc:
+                raise AdquantError(
+                    ErrorCode.DEPENDENCY_UNAVAILABLE,
+                    "Upstream LLM returned malformed JSON tool arguments",
+                    retryable=True,
+                ) from exc
+            if not isinstance(parsed_args, dict):
+                parsed_args = {}
+        else:
+            parsed_args = dict(raw_args)
         calls.append(
             ProviderToolCall(
                 call_id=str(tc.get("id") or f"call_{len(calls)}"),
@@ -257,6 +269,72 @@ def parse_anthropic_response(data: dict[str, Any]) -> ProviderTurnResult:
     )
 
 
+def _sanitize_schema_for_gemini(
+    schema: Any,
+    defs: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Strip JSON-Schema keywords rejected by Gemini v1beta functionDeclarations."""
+    if not isinstance(schema, dict):
+        return {"type": "object"}
+
+    local_defs = defs if defs is not None else schema.get("$defs")
+    if not isinstance(local_defs, dict):
+        local_defs = {}
+
+    if "$ref" in schema and isinstance(schema["$ref"], str):
+        ref_name = schema["$ref"].rsplit("/", 1)[-1]
+        if ref_name in local_defs:
+            return _sanitize_schema_for_gemini(local_defs[ref_name], local_defs)
+
+    out: dict[str, Any] = {}
+    if isinstance(schema.get("description"), str) and schema["description"]:
+        out["description"] = schema["description"]
+
+    if "anyOf" in schema and isinstance(schema["anyOf"], list):
+        non_null = [
+            sub
+            for sub in schema["anyOf"]
+            if not (isinstance(sub, dict) and sub.get("type") == "null")
+        ]
+        has_null = len(non_null) < len(schema["anyOf"])
+        chosen = non_null[0] if non_null else {"type": "string"}
+        sanitized = _sanitize_schema_for_gemini(chosen, local_defs)
+        out.update(sanitized)
+        if has_null:
+            out["nullable"] = True
+        return out
+
+    schema_type = schema.get("type")
+    if isinstance(schema_type, str) and schema_type != "null":
+        out["type"] = schema_type
+    elif isinstance(schema_type, list):
+        non_null_types = [t for t in schema_type if t != "null"]
+        out["type"] = non_null_types[0] if non_null_types else "string"
+        if "null" in schema_type:
+            out["nullable"] = True
+
+    if isinstance(schema.get("enum"), list):
+        out["enum"] = list(schema["enum"])
+
+    if "items" in schema:
+        out["items"] = _sanitize_schema_for_gemini(schema["items"], local_defs)
+
+    if isinstance(schema.get("properties"), dict):
+        out["properties"] = {
+            str(k): _sanitize_schema_for_gemini(v, local_defs)
+            for k, v in schema["properties"].items()
+        }
+        if "type" not in out:
+            out["type"] = "object"
+
+    if isinstance(schema.get("required"), list) and schema["required"]:
+        out["required"] = [str(r) for r in schema["required"]]
+
+    if "type" not in out:
+        out["type"] = "string"
+    return out
+
+
 def build_gemini_request(
     *,
     model: str,
@@ -281,7 +359,7 @@ def build_gemini_request(
                     {
                         "name": t.name,
                         "description": t.description or "",
-                        "parameters": t.inputSchema,
+                        "parameters": _sanitize_schema_for_gemini(t.inputSchema),
                     }
                     for t in mcp_tools
                 ]
