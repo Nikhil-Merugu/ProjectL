@@ -75,8 +75,8 @@ flowchart TD
     INV_EM --> BUD
     INV_SOFT --> BUD
 
-    BUD -->|"Triggered"| BUD_DAMP["bid = min(bid, prev_bid) * 0.85\nSet BUDGET_CIRCUIT_BREAKER\n+ LOWER_DELTA_BYPASS"]
-    BUD -->|"OK"| DELTA{"3. +/- 20% Delta Cap\n[prev * 0.80, prev * 1.20]"}
+    BUD -->|"H > 0 & Triggered"| BUD_DAMP["bid = min(bid, prev_bid) * 0.85\nSet BUDGET_CIRCUIT_BREAKER\n+ LOWER_DELTA_BYPASS"]
+    BUD -->|"H == 0 (Grace) or OK"| DELTA{"3. +/- 20% Delta Cap\n[prev * 0.80, prev * 1.20]"}
     BUD_DAMP --> DELTA
 
     DELTA -->|"Bypass Lower Cap if\nEmergency or Budget Breaker"| BND["4. Absolute Clamp [10c, 500c]\nRound Half-Up -> Integer Cents"]

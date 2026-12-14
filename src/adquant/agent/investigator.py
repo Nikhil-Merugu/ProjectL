@@ -537,15 +537,17 @@ def _collect_citations_and_allowed_sets(
                     "spend_cents",
                     "effective_cpc_cents",
                 }:
-                    try:
-                        dec = Decimal(str(v))
-                        allowed_dollars.add(
-                            (dec / Decimal("100")).quantize(
-                                Decimal("0.01"), rounding=ROUND_HALF_UP
-                            )
-                        )
-                    except InvalidOperation:
-                        pass
+                    if v is not None:
+                        try:
+                            dec = Decimal(str(v))
+                            if dec.is_finite():
+                                allowed_dollars.add(
+                                    (dec / Decimal("100")).quantize(
+                                        Decimal("0.01"), rounding=ROUND_HALF_UP
+                                    )
+                                )
+                        except InvalidOperation:
+                            pass
                 elif (
                     k_str
                     in {
@@ -562,14 +564,15 @@ def _collect_citations_and_allowed_sets(
                 ):
                     try:
                         pct_dec = Decimal(str(v)) * Decimal("100")
-                        allowed_pcts.add(
-                            f"{pct_dec.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)}"
-                        )
-                        allowed_pcts.add(
-                            f"{pct_dec.quantize(Decimal('0.1'), rounding=ROUND_HALF_UP)}"
-                        )
-                        norm = pct_dec.normalize()
-                        allowed_pcts.add(format(norm, "f"))
+                        if pct_dec.is_finite():
+                            allowed_pcts.add(
+                                f"{pct_dec.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)}"
+                            )
+                            allowed_pcts.add(
+                                f"{pct_dec.quantize(Decimal('0.1'), rounding=ROUND_HALF_UP)}"
+                            )
+                            norm = pct_dec.normalize()
+                            allowed_pcts.add(format(norm, "f"))
                     except InvalidOperation:
                         pass
                 elif k_str.endswith("_pct") and v is not None:
@@ -588,11 +591,12 @@ def _collect_citations_and_allowed_sets(
                 elif k_str == "split_ratio" and v is not None:
                     try:
                         sr = Decimal(str(v)) * Decimal("100")
-                        comp = Decimal("100") - sr
-                        for val in (sr, comp):
-                            allowed_pcts.add(f"{val.quantize(Decimal('0.01'))}")
-                            allowed_pcts.add(f"{val.quantize(Decimal('0.1'))}")
-                            allowed_pcts.add(format(val.normalize(), "f"))
+                        if sr.is_finite():
+                            comp = Decimal("100") - sr
+                            for val in (sr, comp):
+                                allowed_pcts.add(f"{val.quantize(Decimal('0.01'))}")
+                                allowed_pcts.add(f"{val.quantize(Decimal('0.1'))}")
+                                allowed_pcts.add(format(val.normalize(), "f"))
                     except InvalidOperation:
                         pass
                 _walk(v, k_str)

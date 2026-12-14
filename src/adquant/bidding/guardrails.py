@@ -178,10 +178,13 @@ def apply_guardrails(
     # Dampen relative to the fixed pre-breaker reference bid (ref_bid) rather than the
     # already-dampened prev_bid so persistent over-pacing holds a steady cut instead of
     # compounding 15% every consecutive hour when spend has stopped.
+    # Require expected_fraction > 0.0 (midnight grace at utc_hour == 0, start of day).
     budget_before = bid.copy()
     expected_fraction = float(utc_hour) / 24.0
     spend_ratio = spend / budget
-    budget_mask = spend_ratio > (config.budget_pacing_multiplier * expected_fraction)
+    budget_mask = (expected_fraction > 0.0) & (
+        spend_ratio > (config.budget_pacing_multiplier * expected_fraction)
+    )
     bid = np.where(budget_mask, np.minimum(bid, ref_bid) * config.budget_dampener, bid)
     budget_after = bid.copy()
     budget_trace = GuardrailStageTrace(

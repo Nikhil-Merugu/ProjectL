@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import platform
@@ -255,12 +256,14 @@ async def run_bidding(
                 if isinstance(exc, AdquantError)
                 else ErrorCode.DEPENDENCY_UNAVAILABLE.value
             )
-            with contextlib.suppress(Exception):
-                await pg.fail_run(
-                    run_id=run_rec.run_id,
-                    error_code=err_code,
-                    error_message=str(exc) or exc.__class__.__name__,
-                    actual_row_count=persisted_count,
+            with contextlib.suppress(BaseException):
+                await asyncio.shield(
+                    pg.fail_run(
+                        run_id=run_rec.run_id,
+                        error_code=err_code,
+                        error_message=str(exc) or exc.__class__.__name__,
+                        actual_row_count=persisted_count,
+                    )
                 )
             raise
     finally:

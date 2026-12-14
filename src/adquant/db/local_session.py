@@ -133,10 +133,18 @@ class LocalSessionStore:
                 try:
                     self._load_unlocked(self._session_path)
                 except Exception as exc:
+                    backup_path = self._session_path.with_name(
+                        f"{self._session_path.name}.corrupt."
+                        f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}"
+                    )
+                    with contextlib.suppress(OSError):
+                        self._session_path.replace(backup_path)
                     logging.getLogger("adquant.local_session").warning(
-                        "Failed to load local session file '%s' (%s); starting fresh.",
+                        "Failed to load local session file '%s' (%s); backed up to '%s' "
+                        "and starting fresh.",
                         self._session_path,
                         exc.__class__.__name__,
+                        backup_path,
                     )
 
     def _load_unlocked(self, path: Path) -> None:
@@ -191,6 +199,11 @@ class LocalSessionStore:
             if total_bulk_rows > 50_000:
                 # Avoid multi-minute synchronous JSON serialization of >50k rows on
                 # local session fallback; keep large datasets live in memory for the session.
+                logging.getLogger("adquant.local_session").warning(
+                    "Skipping local session disk persistence because total_bulk_rows=%d "
+                    "exceeds 50,000; data remains in memory for this session only.",
+                    total_bulk_rows,
+                )
                 return
             payload = {
                 "skus": {k: v.model_dump(mode="json") for k, v in self.skus.items()},
@@ -228,6 +241,11 @@ class LocalSessionStore:
             }
             encoded = json.dumps(payload)
             if len(encoded) > 50_000_000:
+                logging.getLogger("adquant.local_session").warning(
+                    "Skipping local session disk persistence because encoded payload size "
+                    "(%d bytes) exceeds 50 MB; data remains in memory for this session only.",
+                    len(encoded),
+                )
                 return
             tmp_path = self._session_path.with_suffix(self._session_path.suffix + ".tmp")
             try:
@@ -589,11 +607,11 @@ class LocalSessionPostgresRepository:
         error_code: str,
         error_message: str,
         actual_row_count: int = 0,
-    ) -> RunRecord:
+    ) -> RunRecord | None:
         with self._store._lock:
             existing = self._store.runs.get(run_id)
-            if existing is None:
-                raise AdquantError(ErrorCode.NOT_FOUND, f"Run '{run_id}' does not exist")
+            if existing is None or existing.status != "running":
+                return None
             upd = existing.model_copy(
                 update={
                     "status": "failed",

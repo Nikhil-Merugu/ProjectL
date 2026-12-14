@@ -103,6 +103,43 @@ WHERE snapshot_id = {snapshot_id:UUID}
 ORDER BY (campaign_id, search_term, hour_ts)
 """
 
+_SQL_READ_TELEMETRY_WINDOW_AGGREGATES = """
+SELECT
+    bucket_ts AS hour_ts,
+    campaign_id,
+    search_term,
+    sku_id,
+    cluster_id,
+    sum(impressions) AS impressions,
+    sum(clicks) AS clicks,
+    sum(orders) AS orders,
+    sum(spend_cents) AS spend_cents,
+    sum(revenue_cents) AS revenue_cents
+FROM (
+    SELECT
+        if(
+            hour_ts >= {midnight_ts:DateTime('UTC')},
+            {midnight_ts:DateTime('UTC')},
+            {start_ts:DateTime('UTC')}
+        ) AS bucket_ts,
+        campaign_id,
+        search_term,
+        sku_id,
+        cluster_id,
+        impressions,
+        clicks,
+        orders,
+        spend_cents,
+        revenue_cents
+    FROM hourly_telemetry
+    WHERE snapshot_id = {snapshot_id:UUID}
+      AND hour_ts >= {start_ts:DateTime('UTC')}
+      AND hour_ts < {end_ts:DateTime('UTC')}
+)
+GROUP BY bucket_ts, campaign_id, search_term, sku_id, cluster_id
+ORDER BY (campaign_id, search_term, bucket_ts)
+"""
+
 _SQL_READ_OPERATIONAL_SNAPSHOTS = """
 SELECT
     sku_id,
@@ -374,6 +411,9 @@ _SQL_ATTRIBUTION_WITH_CAMPAIGN_AND_RUN = (
 class ClickHouseAnalyticsMixin:
     """Read-only analytical & audit query methods for ClickHouseRepository."""
 
+    def _ensure_open(self) -> None:
+        raise NotImplementedError
+
     def _require_analytics(self) -> Client:
         raise NotImplementedError
 
@@ -381,9 +421,10 @@ class ClickHouseAnalyticsMixin:
         raise NotImplementedError
 
     async def read_entity_universe_arrays(self, snapshot_id: UUID) -> EntityUniverseArrays:
-        client = self._require_analytics()
+        self._ensure_open()
 
         def _read() -> EntityUniverseArrays:
+            client = self._require_analytics()
             res = client.query(
                 _SQL_READ_ENTITY_UNIVERSE,
                 parameters={"snapshot_id": snapshot_id},
@@ -413,14 +454,43 @@ class ClickHouseAnalyticsMixin:
 
         return await asyncio.to_thread(_read)
 
+    @staticmethod
+    def _build_telemetry_arrays(cols: list[Any]) -> HourlyTelemetryArrays:
+        if not cols:
+            return HourlyTelemetryArrays(
+                hour_ts=[],
+                campaign_ids=[],
+                search_terms=[],
+                sku_ids=[],
+                cluster_ids=[],
+                impressions=np.empty(0, dtype=np.uint32),
+                clicks=np.empty(0, dtype=np.uint32),
+                orders=np.empty(0, dtype=np.uint32),
+                spend_cents=np.empty(0, dtype=np.uint64),
+                revenue_cents=np.empty(0, dtype=np.uint64),
+            )
+        return HourlyTelemetryArrays(
+            hour_ts=[ensure_utc(x) for x in cols[0]],
+            campaign_ids=[UUID(str(x)) for x in cols[1]],
+            search_terms=[str(x) for x in cols[2]],
+            sku_ids=[str(x) for x in cols[3]],
+            cluster_ids=[str(x) for x in cols[4]],
+            impressions=np.asarray(cols[5], dtype=np.uint32),
+            clicks=np.asarray(cols[6], dtype=np.uint32),
+            orders=np.asarray(cols[7], dtype=np.uint32),
+            spend_cents=np.asarray(cols[8], dtype=np.uint64),
+            revenue_cents=np.asarray(cols[9], dtype=np.uint64),
+        )
+
     async def read_hourly_telemetry_arrays(
         self, snapshot_id: UUID, start_ts: datetime, end_ts: datetime
     ) -> HourlyTelemetryArrays:
-        client = self._require_analytics()
+        self._ensure_open()
         start_utc = ensure_utc(start_ts)
         end_utc = ensure_utc(end_ts)
 
         def _read() -> HourlyTelemetryArrays:
+            client = self._require_analytics()
             res = client.query(
                 _SQL_READ_TELEMETRY_RANGE,
                 parameters={
@@ -433,43 +503,47 @@ class ClickHouseAnalyticsMixin:
                 tz_mode="aware",
                 query_tz="UTC",
             )
-            cols = res.result_columns
-            if not cols:
-                return HourlyTelemetryArrays(
-                    hour_ts=[],
-                    campaign_ids=[],
-                    search_terms=[],
-                    sku_ids=[],
-                    cluster_ids=[],
-                    impressions=np.empty(0, dtype=np.uint32),
-                    clicks=np.empty(0, dtype=np.uint32),
-                    orders=np.empty(0, dtype=np.uint32),
-                    spend_cents=np.empty(0, dtype=np.uint64),
-                    revenue_cents=np.empty(0, dtype=np.uint64),
-                )
-            return HourlyTelemetryArrays(
-                hour_ts=[ensure_utc(x) for x in cols[0]],
-                campaign_ids=[UUID(str(x)) for x in cols[1]],
-                search_terms=[str(x) for x in cols[2]],
-                sku_ids=[str(x) for x in cols[3]],
-                cluster_ids=[str(x) for x in cols[4]],
-                impressions=np.asarray(cols[5], dtype=np.uint32),
-                clicks=np.asarray(cols[6], dtype=np.uint32),
-                orders=np.asarray(cols[7], dtype=np.uint32),
-                spend_cents=np.asarray(cols[8], dtype=np.uint64),
-                revenue_cents=np.asarray(cols[9], dtype=np.uint64),
+            return self._build_telemetry_arrays(res.result_columns)
+
+        return await asyncio.to_thread(_read)
+
+    async def read_window_telemetry_arrays(
+        self, snapshot_id: UUID, start_ts: datetime, end_ts: datetime
+    ) -> HourlyTelemetryArrays:
+        """Push 30d + intraday telemetry aggregation into ClickHouse SQL for single-hour runs."""
+        self._ensure_open()
+        start_utc = ensure_utc(start_ts)
+        end_utc = ensure_utc(end_ts)
+        midnight_utc = end_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+
+        def _read() -> HourlyTelemetryArrays:
+            client = self._require_analytics()
+            res = client.query(
+                _SQL_READ_TELEMETRY_WINDOW_AGGREGATES,
+                parameters={
+                    "snapshot_id": snapshot_id,
+                    "start_ts": start_utc,
+                    "end_ts": end_utc,
+                    "midnight_ts": midnight_utc,
+                },
+                settings=self._query_settings(),
+                column_oriented=True,
+                tz_mode="aware",
+                query_tz="UTC",
             )
+            return self._build_telemetry_arrays(res.result_columns)
 
         return await asyncio.to_thread(_read)
 
     async def read_operational_snapshots_arrays(
         self, snapshot_id: UUID, start_ts: datetime, end_ts: datetime
     ) -> OperationalSnapshotArrays:
-        client = self._require_analytics()
+        self._ensure_open()
         start_utc = ensure_utc(start_ts)
         end_utc = ensure_utc(end_ts)
 
         def _read() -> OperationalSnapshotArrays:
+            client = self._require_analytics()
             res = client.query(
                 _SQL_READ_OPERATIONAL_SNAPSHOTS,
                 parameters={
@@ -514,9 +588,10 @@ class ClickHouseAnalyticsMixin:
         return await asyncio.to_thread(_read)
 
     async def read_bid_decisions(self, run_id: UUID) -> list[BidDecisionRow]:
-        client = self._require_analytics()
+        self._ensure_open()
 
         def _read() -> list[BidDecisionRow]:
+            client = self._require_analytics()
             res = client.query(
                 _SQL_READ_BID_DECISIONS,
                 parameters={"run_id": run_id},
@@ -576,9 +651,10 @@ class ClickHouseAnalyticsMixin:
         return await asyncio.to_thread(_read)
 
     async def read_replay_report(self, comparison_run_id: UUID) -> ReplayReportRow | None:
-        client = self._require_analytics()
+        self._ensure_open()
 
         def _read() -> ReplayReportRow | None:
+            client = self._require_analytics()
             res = client.query(
                 _SQL_READ_REPLAY_REPORT,
                 parameters={"comparison_run_id": comparison_run_id},
@@ -605,10 +681,11 @@ class ClickHouseAnalyticsMixin:
     async def read_operational_snapshots_at_hour(
         self, snapshot_id: UUID, decision_hour: datetime
     ) -> OperationalSnapshotArrays:
-        client = self._require_analytics()
+        self._ensure_open()
         hour_utc = ensure_utc(decision_hour)
 
         def _read() -> OperationalSnapshotArrays:
+            client = self._require_analytics()
             res = client.query(
                 _SQL_READ_OPERATIONAL_SNAPSHOT_AT_HOUR,
                 parameters={
@@ -654,10 +731,11 @@ class ClickHouseAnalyticsMixin:
     async def read_prior_run_bids(
         self, run_id: UUID, decision_hour: datetime
     ) -> dict[tuple[UUID, str], float]:
-        client = self._require_analytics()
+        self._ensure_open()
         hour_utc = ensure_utc(decision_hour)
 
         def _read() -> dict[tuple[UUID, str], float]:
+            client = self._require_analytics()
             res = client.query(
                 _SQL_READ_PRIOR_RUN_BIDS,
                 parameters={"run_id": run_id, "decision_hour": hour_utc},
@@ -680,9 +758,10 @@ class ClickHouseAnalyticsMixin:
     async def campaign_exists_in_snapshot(
         self, snapshot_id: UUID, campaign_id: UUID
     ) -> bool:
-        client = self._require_analytics()
+        self._ensure_open()
 
         def _read() -> bool:
+            client = self._require_analytics()
             res = client.query(
                 _SQL_CAMPAIGN_EXISTS_IN_SNAPSHOT,
                 parameters={"snapshot_id": snapshot_id, "campaign_id": campaign_id},
@@ -699,11 +778,12 @@ class ClickHouseAnalyticsMixin:
         start_ts: datetime,
         end_ts: datetime,
     ) -> list[CampaignHourlyFinancialRow]:
-        client = self._require_analytics()
+        self._ensure_open()
         s_utc = ensure_utc(start_ts)
         e_utc = ensure_utc(end_ts)
 
         def _read() -> list[CampaignHourlyFinancialRow]:
+            client = self._require_analytics()
             res = client.query(
                 _SQL_READ_CAMPAIGN_HOURLY_FINANCIALS,
                 parameters={
@@ -739,11 +819,12 @@ class ClickHouseAnalyticsMixin:
         start_ts: datetime,
         end_ts: datetime,
     ) -> list[CampaignHourlySpendRow]:
-        client = self._require_analytics()
+        self._ensure_open()
         s_utc = ensure_utc(start_ts)
         e_utc = ensure_utc(end_ts)
 
         def _read() -> list[CampaignHourlySpendRow]:
+            client = self._require_analytics()
             res = client.query(
                 _SQL_READ_CAMPAIGN_HOURLY_SPEND_AND_CLICKS,
                 parameters={
@@ -774,11 +855,12 @@ class ClickHouseAnalyticsMixin:
         start_ts: datetime,
         end_ts: datetime,
     ) -> dict[datetime, list[str]]:
-        client = self._require_analytics()
+        self._ensure_open()
         s_utc = ensure_utc(start_ts)
         e_utc = ensure_utc(end_ts)
 
         def _read() -> dict[datetime, list[str]]:
+            client = self._require_analytics()
             res = client.query(
                 _SQL_READ_CAMPAIGN_HOURLY_DECISION_REASONS,
                 parameters={
@@ -808,7 +890,7 @@ class ClickHouseAnalyticsMixin:
         campaign_id: UUID | None = None,
         run_id: UUID | None = None,
     ) -> list[BidDecisionRow]:
-        client = self._require_analytics()
+        self._ensure_open()
         hour_utc = ensure_utc(decision_hour)
 
         params: dict[str, Any] = {
@@ -830,6 +912,7 @@ class ClickHouseAnalyticsMixin:
             sql = _SQL_ATTRIBUTION_BASE
 
         def _read() -> list[BidDecisionRow]:
+            client = self._require_analytics()
             res = client.query(
                 sql,
                 parameters=params,

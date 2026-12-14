@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Literal
+
 import numpy as np
 
 from adquant.bidding.estimator import estimate_cvr
@@ -51,31 +53,8 @@ def evaluate_policy(
             stage_traces=empty_traces,
         )
 
-    est = estimate_cvr(
-        clicks=features.clicks,
-        orders=features.orders,
-        cluster_clicks=features.cluster_clicks,
-        cluster_orders=features.cluster_orders,
-        sku_clicks=features.sku_clicks,
-        sku_orders=features.sku_orders,
-        dataset_clicks=features.dataset_clicks,
-        dataset_orders=features.dataset_orders,
-        prior_strength=config.prior_strength,
-        pricing_mode=config.pricing_mode,
-        rng=rng,
-    )
-
-    has_orders = features.orders > 0
-    safe_orders = np.where(has_orders, features.orders.astype(np.float64), 1.0)
-    aov_cents = np.where(
-        has_orders,
-        features.attributed_revenue_cents / safe_orders,
-        features.price_cents,
-    )
-    expected_cpc_contrib = est.selected_cvr * aov_cents * features.margin_fraction
-    raw_bid_cents = expected_cpc_contrib * config.target_profit_factor
-
-    # Eligibility and invalid-input gate
+    # Eligibility and invalid-input gate BEFORE estimate_cvr so invalid rows never abort
+    # the hour or perturb thompson_sampling RNG draws for actionable entities.
     nonfinite_mask = ~(
         np.isfinite(features.price_cents)
         & np.isfinite(features.cogs_cents)
@@ -86,9 +65,22 @@ def evaluate_policy(
         & np.isfinite(features.daily_budget_cents)
         & np.isfinite(features.spend_today_cents)
         & np.isfinite(features.previous_bid_cents)
+        & np.isfinite(features.reference_bid_cents)
         & np.isfinite(features.attributed_revenue_cents)
-        & np.isfinite(raw_bid_cents)
-        & np.isfinite(expected_cpc_contrib)
+    )
+    bad_count_mask = (
+        (features.clicks < 0)
+        | (features.orders < 0)
+        | (features.orders > features.clicks)
+        | (features.cluster_clicks < 0)
+        | (features.cluster_orders < 0)
+        | (features.cluster_orders > features.cluster_clicks)
+        | (features.sku_clicks < 0)
+        | (features.sku_orders < 0)
+        | (features.sku_orders > features.sku_clicks)
+        | (features.dataset_clicks < 0)
+        | (features.dataset_orders < 0)
+        | (features.dataset_orders > features.dataset_clicks)
     )
     inactive_mask = np.array([s != "active" for s in features.campaign_statuses], dtype=bool)
     zero_budget_mask = features.daily_budget_cents <= 0.0
@@ -96,10 +88,12 @@ def evaluate_policy(
         (features.price_cents <= 0.0)
         | (features.margin_fraction <= 0.0)
         | (features.previous_bid_cents <= 0.0)
+        | (features.reference_bid_cents <= 0.0)
         | (features.inventory_units < 0.0)
         | (features.avg_daily_sales < 0.0)
         | (features.spend_today_cents < 0.0)
         | (features.attributed_revenue_cents < 0.0)
+        | bad_count_mask
     )
 
     actionable_mask = ~(
@@ -116,6 +110,19 @@ def evaluate_policy(
             failure_codes[idx] = FailureReason.ZERO_BUDGET.value
         elif bad_financial_mask[idx]:
             failure_codes[idx] = FailureReason.INVALID_FINANCIAL_INPUT.value
+
+    prior_cvr_all = np.zeros(n, dtype=np.float64)
+    prior_sources_all = ["fixed_fallback"] * n
+    alpha0_all = np.zeros(n, dtype=np.float64)
+    beta0_all = np.zeros(n, dtype=np.float64)
+    alpha_all = np.zeros(n, dtype=np.float64)
+    beta_all = np.zeros(n, dtype=np.float64)
+    posterior_mean_all = np.zeros(n, dtype=np.float64)
+    selected_cvr_all = np.zeros(n, dtype=np.float64)
+    aov_cents_all = np.zeros(n, dtype=np.float64)
+    expected_cpc_contrib_all = np.zeros(n, dtype=np.float64)
+    raw_bid_cents_all = np.zeros(n, dtype=np.float64)
+    has_orders = (features.orders > 0) & actionable_mask
 
     pre_round_all = np.zeros(n, dtype=np.float64)
     final_all = np.zeros(n, dtype=np.int64)
@@ -142,8 +149,62 @@ def evaluate_policy(
 
     actionable_idx = np.flatnonzero(actionable_mask)
     if actionable_idx.size > 0:
+        est = estimate_cvr(
+            clicks=features.clicks[actionable_idx],
+            orders=features.orders[actionable_idx],
+            cluster_clicks=features.cluster_clicks[actionable_idx],
+            cluster_orders=features.cluster_orders[actionable_idx],
+            sku_clicks=features.sku_clicks[actionable_idx],
+            sku_orders=features.sku_orders[actionable_idx],
+            dataset_clicks=features.dataset_clicks[actionable_idx],
+            dataset_orders=features.dataset_orders[actionable_idx],
+            prior_strength=config.prior_strength,
+            pricing_mode=config.pricing_mode,
+            rng=rng,
+        )
+
+        act_has_orders = features.orders[actionable_idx] > 0
+        act_safe_orders = np.where(
+            act_has_orders, features.orders[actionable_idx].astype(np.float64), 1.0
+        )
+        act_aov_cents = np.where(
+            act_has_orders,
+            features.attributed_revenue_cents[actionable_idx] / act_safe_orders,
+            features.price_cents[actionable_idx],
+        )
+        act_expected_cpc = (
+            est.selected_cvr * act_aov_cents * features.margin_fraction[actionable_idx]
+        )
+        act_raw_bid = act_expected_cpc * config.target_profit_factor
+
+        prior_cvr_all[actionable_idx] = est.prior_cvr
+        for pos, orig_idx_np in enumerate(actionable_idx):
+            prior_sources_all[int(orig_idx_np)] = est.prior_fallback_sources[pos]
+        alpha0_all[actionable_idx] = est.alpha0
+        beta0_all[actionable_idx] = est.beta0
+        alpha_all[actionable_idx] = est.alpha
+        beta_all[actionable_idx] = est.beta
+        posterior_mean_all[actionable_idx] = est.posterior_mean
+        selected_cvr_all[actionable_idx] = est.selected_cvr
+        aov_cents_all[actionable_idx] = act_aov_cents
+        expected_cpc_contrib_all[actionable_idx] = act_expected_cpc
+        raw_bid_cents_all[actionable_idx] = act_raw_bid
+
+        overflow_mask = ~(np.isfinite(act_raw_bid) & np.isfinite(act_expected_cpc))
+        if np.any(overflow_mask):
+            for over_pos in np.flatnonzero(overflow_mask):
+                orig_idx = int(actionable_idx[int(over_pos)])
+                actionable_mask[orig_idx] = False
+                has_orders[orig_idx] = False
+                code = FailureReason.NONFINITE_NUMERIC.value
+                failure_codes[orig_idx] = code
+                primary_reasons[orig_idx] = code
+                triggered_per_entity[orig_idx] = (code,)
+            actionable_idx = np.flatnonzero(actionable_mask)
+
+    if actionable_idx.size > 0:
         gr = apply_guardrails(
-            raw_bid_cents=raw_bid_cents[actionable_idx],
+            raw_bid_cents=raw_bid_cents_all[actionable_idx],
             previous_bid_cents=features.previous_bid_cents[actionable_idx],
             reference_bid_cents=features.reference_bid_cents[actionable_idx],
             inventory_units=features.inventory_units[actionable_idx],
@@ -183,7 +244,9 @@ def evaluate_policy(
 
     records: list[BidDecisionRecord] = []
     for idx in range(n):
-        aov_src: str = "trailing_observations" if has_orders[idx] else "sku_price_fallback"
+        aov_src: Literal["trailing_observations", "sku_price_fallback"] = (
+            "trailing_observations" if has_orders[idx] else "sku_price_fallback"
+        )
         records.append(
             BidDecisionRecord(
                 snapshot_id=features.snapshot_id,
@@ -195,30 +258,26 @@ def evaluate_policy(
                 cluster_id=features.cluster_ids[idx],
                 is_actionable=bool(actionable_mask[idx]),
                 failure_code=failure_codes[idx],
-                trailing_clicks=int(features.clicks[idx]),
-                trailing_orders=int(features.orders[idx]),
-                prior_cvr=float(est.prior_cvr[idx]),
-                prior_fallback_source=est.prior_fallback_sources[idx],
-                alpha0=float(est.alpha0[idx]),
-                beta0=float(est.beta0[idx]),
-                alpha=float(est.alpha[idx]),
-                beta=float(est.beta[idx]),
-                posterior_mean=float(est.posterior_mean[idx]),
-                selected_cvr=float(est.selected_cvr[idx]),
+                trailing_clicks=max(0, int(features.clicks[idx])),
+                trailing_orders=max(0, int(features.orders[idx])),
+                prior_cvr=float(prior_cvr_all[idx]),
+                prior_fallback_source=prior_sources_all[idx],
+                alpha0=float(alpha0_all[idx]),
+                beta0=float(beta0_all[idx]),
+                alpha=float(alpha_all[idx]),
+                beta=float(beta_all[idx]),
+                posterior_mean=float(posterior_mean_all[idx]),
+                selected_cvr=float(selected_cvr_all[idx]),
                 pricing_mode=config.pricing_mode,
-                aov_cents=_safe_finite(float(aov_cents[idx])),
-                aov_source=(
-                    "trailing_observations"
-                    if aov_src == "trailing_observations"
-                    else "sku_price_fallback"
-                ),
+                aov_cents=_safe_finite(float(aov_cents_all[idx])),
+                aov_source=aov_src,
                 margin_fraction=_safe_finite(float(features.margin_fraction[idx])),
                 target_profit_factor=config.target_profit_factor,
                 expected_contribution_per_click_cents=_safe_finite(
-                    float(expected_cpc_contrib[idx])
+                    float(expected_cpc_contrib_all[idx])
                 ),
                 previous_bid_cents=_safe_finite(float(features.previous_bid_cents[idx])),
-                raw_bid_cents=_safe_finite(float(raw_bid_cents[idx])),
+                raw_bid_cents=_safe_finite(float(raw_bid_cents_all[idx])),
                 inventory_before_cents=float(inv_before_all[idx]),
                 inventory_after_cents=float(inv_after_all[idx]),
                 budget_before_cents=float(budget_before_all[idx]),
@@ -273,7 +332,7 @@ def evaluate_policy(
         records=tuple(records),
         final_bids_cents=final_all,
         pre_round_bids_cents=pre_round_all,
-        raw_bids_cents=np.where(np.isfinite(raw_bid_cents), raw_bid_cents, 0.0),
+        raw_bids_cents=np.where(np.isfinite(raw_bid_cents_all), raw_bid_cents_all, 0.0),
         is_actionable=actionable_mask,
         stage_traces=stage_traces,
     )

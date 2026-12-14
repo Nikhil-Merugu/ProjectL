@@ -411,6 +411,21 @@ class RelativeImprovementSummary(BaseModel):
     thin_entity_win_rate_pct: float
 
 
+class PriorSensitivityPoint(BaseModel):
+    """Out-of-sample calibration metrics for a single prior-strength setting M."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    prior_strength: float = Field(gt=0.0)
+    all_entities: StratumCalibrationMetrics
+    thin_data: StratumCalibrationMetrics
+    high_volume: StratumCalibrationMetrics
+    thin_brier_reduction_pct: float
+    thin_log_loss_reduction_pct: float
+    high_volume_brier_reduction_pct: float
+    high_volume_log_loss_reduction_pct: float
+
+
 class CalibrationReport(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 

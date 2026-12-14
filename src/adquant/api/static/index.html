@@ -177,6 +177,19 @@
         </div>
       </div>
 
+      <!-- Remote Mode Bearer Token (shown only when ADQUANT_MODE=remote) -->
+      <template x-if="authRequired">
+        <div class="space-y-1.5">
+          <label class="text-xs font-semibold text-slate-700">Remote Mode Auth Token (<code class="font-mono text-slate-500">Authorization: Bearer</code>)</label>
+          <input type="password"
+                 x-model="remoteAuthToken"
+                 @input="setRemoteAuthToken(remoteAuthToken)"
+                 autocomplete="off"
+                 placeholder="Paste ADQUANT_REMOTE_AUTH_TOKEN..."
+                 class="w-full bg-white border border-slate-300 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 focus:outline-none rounded-xl px-3 py-2.5 text-sm font-mono text-slate-900 placeholder-slate-400" />
+        </div>
+      </template>
+
       <template x-if="verifyError">
         <div class="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-700 font-medium" x-text="verifyError"></div>
       </template>
@@ -558,19 +571,19 @@
                     <div x-show="msg.inspectionCard.needs_economics_confirmation" class="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
                       <label class="block">
                         <span class="text-slate-600 font-medium">Price ($)</span>
-                        <input type="number" step="0.01" x-model="confirmDefaults.price" class="mt-1 w-full bg-white border border-slate-300 focus:border-indigo-500 focus:outline-none rounded-lg px-2.5 py-1.5 font-mono text-slate-900" />
+                        <input type="number" step="0.01" x-model="msg.confirmDefaults.price" class="mt-1 w-full bg-white border border-slate-300 focus:border-indigo-500 focus:outline-none rounded-lg px-2.5 py-1.5 font-mono text-slate-900" />
                       </label>
                       <label class="block">
                         <span class="text-slate-600 font-medium">Margin (%)</span>
-                        <input type="number" step="0.5" x-model="confirmDefaults.marginPct" class="mt-1 w-full bg-white border border-slate-300 focus:border-indigo-500 focus:outline-none rounded-lg px-2.5 py-1.5 font-mono text-slate-900" />
+                        <input type="number" step="0.5" x-model="msg.confirmDefaults.marginPct" class="mt-1 w-full bg-white border border-slate-300 focus:border-indigo-500 focus:outline-none rounded-lg px-2.5 py-1.5 font-mono text-slate-900" />
                       </label>
                       <label class="block">
                         <span class="text-slate-600 font-medium">Inventory (units)</span>
-                        <input type="number" step="1" x-model="confirmDefaults.inventoryUnits" class="mt-1 w-full bg-white border border-slate-300 focus:border-indigo-500 focus:outline-none rounded-lg px-2.5 py-1.5 font-mono text-slate-900" />
+                        <input type="number" step="1" x-model="msg.confirmDefaults.inventoryUnits" class="mt-1 w-full bg-white border border-slate-300 focus:border-indigo-500 focus:outline-none rounded-lg px-2.5 py-1.5 font-mono text-slate-900" />
                       </label>
                       <label class="block">
                         <span class="text-slate-600 font-medium">Daily Budget ($)</span>
-                        <input type="number" step="1" x-model="confirmDefaults.dailyBudget" class="mt-1 w-full bg-white border border-slate-300 focus:border-indigo-500 focus:outline-none rounded-lg px-2.5 py-1.5 font-mono text-slate-900" />
+                        <input type="number" step="1" x-model="msg.confirmDefaults.dailyBudget" class="mt-1 w-full bg-white border border-slate-300 focus:border-indigo-500 focus:outline-none rounded-lg px-2.5 py-1.5 font-mono text-slate-900" />
                       </label>
                     </div>
 

@@ -129,11 +129,6 @@ async def explain_bid(
         ]
 
         if not authorized_matches:
-            if matches:
-                raise AdquantError(
-                    ErrorCode.UNAUTHORIZED,
-                    "Caller is not authorized to access matching bid decisions",
-                )
             raise AdquantError(
                 ErrorCode.NOT_FOUND,
                 "No bid decision found for the requested identity",

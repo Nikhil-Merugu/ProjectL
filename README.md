@@ -81,7 +81,7 @@ flowchart LR
     PG & CH --> ENG["Vectorized float64 Engine\n(Bayesian Shrinkage + Guardrail LUT)"]
     ENG -->|"Chunked Write + SHA-256 Checksum"| CH
     CH & PG --> UI["FastAPI + Alpine.js UI\n+ Bulksheet CSV Exporter"]
-    CH & PG --> MCP["Read-Only FastMCP Server\n(4 Approved Tools)"]
+    CH & PG --> MCP["Read-Only FastMCP Server\n(7 Approved Tools)"]
     MCP <--> AI["Ask Clara AI Investigator\n(OpenAI / Anthropic / Gemini / Grok / Offline Planner)"]
 ```
 
@@ -95,17 +95,19 @@ flowchart TD
     INV -->|"3 <= days < 14"| SOFT["Soft Scale: bid * (days / 14)\nINVENTORY_THROTTLE"]
     INV -->|"days >= 14"| BUD{"Budget Pacing\nspend / budget > 1.25 * (H/24)"}
     EM & SOFT --> BUD
-    BUD -->|"Triggered"| DAMP["bid = min(bid, prev) * 0.85\nBUDGET_CIRCUIT_BREAKER\n+ LOWER_DELTA_BYPASS"]
-    BUD -->|"Normal"| CAP{"+/- 20% Delta Cap\nBypass Lower Cap if Flagged"}
+    BUD -->|"H > 0 & Triggered"| DAMP["bid = min(bid, prev) * 0.85\nBUDGET_CIRCUIT_BREAKER\n+ LOWER_DELTA_BYPASS"]
+    BUD -->|"H == 0 (Grace) or Normal"| CAP{"+/- 20% Delta Cap\nBypass Lower Cap if Flagged"}
     DAMP --> CAP
     CAP --> BND["Clamp [10c, 500c] & Round Half-Up -> Final Bid"]
 ```
+
+> **Midnight Budget Pacing Grace (`utc_hour == 0`):** `expected_fraction = utc_hour / 24.0`, and the budget circuit breaker explicitly requires `expected_fraction > 0.0` before firing. Because intraday spend resets at UTC midnight (`[00:00, H)`), skipping `H == 0` ensures tiny residual or midnight-boundary spend does not spuriously trip the circuit breaker before the first hour has elapsed (`guardrails.py`).
 
 ---
 
 ## Read-Only FastMCP Tools & AI Boundary
 
-The MCP server (`uv run adquant mcp --transport stdio|http`) exposes **4 read-only analytical tools** with strict input validation, zero raw SQL access, and explicit uncertainty/ambiguity refusals:
+The MCP server (`uv run adquant mcp --transport stdio|http`) exposes **7 read-only analytical tools** with strict input validation, zero raw SQL access, and explicit uncertainty/ambiguity refusals:
 
 | MCP Tool | Purpose | Strict Safety Guarantee |
 |---|---|---|
@@ -114,6 +116,8 @@ The MCP server (`uv run adquant mcp --transport stdio|http`) exposes **4 read-on
 | `detect_spend_anomalies` | Positive z-score spikes against 14-day same-hour baselines | Marks matched decision reasons as audit context, not causation |
 | `compare_policy_dry_run` | Compares two completed, aligned `dry_run_policy` runs | Enforces `projection_status: "unavailable"` (no fabricated elasticity) |
 | `evaluate_cvr_calibration` | Chronological 70/30 out-of-sample CVR holdout evaluation vs. naive `orders / clicks` | Strict `[T_start, T_split)` vs `[T_split, T_end)` split; zero future leakage |
+| `inspect_uploaded_report` | Read-only `.csv`/`.xlsx` structure, date range, and proposed default economics inspection | Never writes to PostgreSQL or ClickHouse; rejects legacy `.xls` binaries |
+| `propose_spreadsheet_schema` | Analyzes non-standard report headers and 3 sample rows to map canonical fields | Read-only proposal; never persists uploaded bytes or credentials |
 
 ---
 
@@ -130,11 +134,14 @@ Measured on the deterministic `demo` snapshot (`seed=42`, `70/30` split, `1,519`
 | **Hierarchical Bayes v1 (`M=20`)** | **`0.00022`** | **`0.28441`** | **`0.00157`** | **`0.04065`** | **`0.28033`** | **`-35.98%` Brier / `-70.76%` Log-Loss** |
 | **Hierarchical Bayes v2 (`M=40`)** | **`0.00022`** | **`0.28440`** | **`0.00148`** | **`0.04043`** | **`0.27895`** | **`-36.32%` Brier / `-70.91%` Log-Loss** |
 
-Reproduce on any sealed snapshot (including uploaded seller `.csv`/`.xlsx` reports):
+Reproduce on any sealed snapshot (including uploaded seller `.csv`/`.xlsx` reports) or run the bias-variance prior-strength sweep (`M in {5, 10, 20, 40, 80, 160}`):
 
 ```bash
 uv run adquant calibrate --snapshot demo-v1 --split-ratio 0.7
+uv run python scripts/ablate_prior_strength.py --profile demo --seed 42
 ```
+
+> **Why `M=20` vs `M=40`:** Lower `M` (`5–10`) leaves thin-data (`< 10` click) entities under-regularized against zero-order variance, while excessive `M` (`80–160`) introduces shrinkage bias on high-volume entities whose empirical `orders / clicks` has already converged. On the `demo` snapshot, `M=20..40` sits at the empirical bias-variance knee (`-35.98%` to `-36.32%` thin Brier reduction and `-70.76%` to `-70.91%` thin log-loss reduction without degrading high-volume calibration; inspect the full curve via `evaluate_prior_strength_sensitivity`).
 
 ---
 
@@ -156,7 +163,7 @@ Two-tier reproducible benchmarks (see [`BENCHMARKS.md`](BENCHMARKS.md)). Tier A 
 | Live `POST /v1/agent/ask` (10 async workers) | Tier B Live DB (PostgreSQL 16 + ClickHouse 24.11) | 52.84 | 57.14 | 18.9 req/s |
 | Live `POST /v1/bidding/run` E2E (50k entities) | Tier B Live DB (PostgreSQL 16 + ClickHouse 24.11) | 176,191.70 | 185,100.68 | — |
 
-> **Tier Separation:** Tier A measures CPU & memory compute throughput strictly in-memory; Tier B isolates loopback ASGI concurrency (`10` parallel `httpx` workers) cleanly from live PostgreSQL 16 + ClickHouse database I/O. The live Tier B rows were measured against the Docker Compose stack; the 50k-entity `POST /v1/bidding/run` E2E path is the slowest measurement (~3 minutes p50), dominated by ClickHouse feature reads. Reproduce with `uv run python scripts/benchmark.py --tier-b-only --warmup 1 --repeats 3 --write-md BENCHMARKS.md` while the Docker services are running.
+> **Tier Separation & 50k Bottleneck Profile:** Tier A measures CPU & memory compute throughput strictly in-memory; Tier B isolates loopback ASGI concurrency (`10` parallel `httpx` workers) cleanly from live PostgreSQL 16 + ClickHouse database I/O. In the committed `2026-12-10` live Tier B run, vectorized policy compute (`1.32s`) and ClickHouse batch insert (`1.81s`) are <2% of the `176.2s` `POST /v1/bidding/run` p50 — `109.4s` (~62%) was Python decoding of `36,000,000` raw hourly rows (`50k x 720h`) via `read_hourly_telemetry_arrays`, so `load_frozen_features_for_hour` now supports SQL `GROUP BY` pushdown (`read_window_telemetry_arrays`, up to 360x–720x wire reduction). Reproduce with `uv run python scripts/benchmark.py --tier-b-only --warmup 1 --repeats 3 --write-md BENCHMARKS.md` while the Docker services are running.
 
 ---
 

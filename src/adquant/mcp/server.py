@@ -248,6 +248,7 @@ def create_mcp_server(
                 settings=cfg,
                 pg_repo=pg_repo,
                 ch_repo=ch_repo,
+                access_context=ctx,
             )
             return res.model_dump(mode="json")
         except Exception as exc:

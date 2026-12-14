@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from datetime import datetime, timedelta
 from typing import Literal
 from uuid import UUID
@@ -13,6 +14,7 @@ from adquant.bidding.models import (
     CalibrationBin,
     CalibrationReport,
     ModelCalibrationSummary,
+    PriorSensitivityPoint,
     RelativeImprovementSummary,
     StratumCalibrationMetrics,
 )
@@ -27,8 +29,10 @@ from adquant.db.models import (
 )
 from adquant.db.postgres import PostgresRepository
 from adquant.errors import AdquantError, ErrorCode
+from adquant.metrics.validators import AccessContext
 
 _LOG_LOSS_EPS = 1e-6
+DEFAULT_PRIOR_STRENGTH_SWEEP: tuple[float, ...] = (5.0, 10.0, 20.0, 40.0, 80.0, 160.0)
 
 
 def compute_split_timestamp(
@@ -160,6 +164,7 @@ def evaluate_cvr_calibration_from_arrays(
     telemetry: HourlyTelemetryArrays,
     split_ratio: float = 0.7,
     thin_click_threshold: int = 10,
+    access_context: AccessContext | None = None,
 ) -> CalibrationReport:
     """Pure, deterministic out-of-sample CVR holdout evaluation with zero future leakage.
 
@@ -167,117 +172,29 @@ def evaluate_cvr_calibration_from_arrays(
     - Estimation window: ``[train_start_ts, T_split)``
     - Holdout evaluation window: ``[T_split, holdout_end_ts)`` (entities with ``n_holdout >= 1``)
     """
-    if thin_click_threshold < 1:
-        raise AdquantError(
-            ErrorCode.INVALID_INPUT,
-            f"thin_click_threshold must be >= 1, got {thin_click_threshold}",
-        )
-
     train_start_ts = ensure_utc(snapshot.warmup_start_ts)
     holdout_end_ts = ensure_utc(snapshot.eval_end_ts)
     split_ts = compute_split_timestamp(train_start_ts, holdout_end_ts, split_ratio=split_ratio)
-
-    # Aggregate strictly separated training and holdout observations
-    train_ent_clicks: dict[tuple[UUID, str], int] = {}
-    train_ent_orders: dict[tuple[UUID, str], int] = {}
-    train_clu_clicks: dict[tuple[str, str], int] = {}
-    train_clu_orders: dict[tuple[str, str], int] = {}
-    train_sku_clicks: dict[str, int] = {}
-    train_sku_orders: dict[str, int] = {}
-    train_ds_clicks = 0
-    train_ds_orders = 0
-
-    holdout_ent_clicks: dict[tuple[UUID, str], int] = {}
-    holdout_ent_orders: dict[tuple[UUID, str], int] = {}
-
-    for idx, raw_hr in enumerate(telemetry.hour_ts):
-        hr = ensure_utc(raw_hr)
-        if hr < train_start_ts or hr >= holdout_end_ts:
-            continue
-        cid = telemetry.campaign_ids[idx]
-        term = telemetry.search_terms[idx]
-        clk = int(telemetry.clicks[idx])
-        ord_cnt = int(telemetry.orders[idx])
-        ent_key = (cid, term)
-
-        if hr < split_ts:
-            sku_id = telemetry.sku_ids[idx]
-            clu_key = (sku_id, telemetry.cluster_ids[idx])
-            train_ent_clicks[ent_key] = train_ent_clicks.get(ent_key, 0) + clk
-            train_ent_orders[ent_key] = train_ent_orders.get(ent_key, 0) + ord_cnt
-            train_clu_clicks[clu_key] = train_clu_clicks.get(clu_key, 0) + clk
-            train_clu_orders[clu_key] = train_clu_orders.get(clu_key, 0) + ord_cnt
-            train_sku_clicks[sku_id] = train_sku_clicks.get(sku_id, 0) + clk
-            train_sku_orders[sku_id] = train_sku_orders.get(sku_id, 0) + ord_cnt
-            train_ds_clicks += clk
-            train_ds_orders += ord_cnt
-        else:
-            holdout_ent_clicks[ent_key] = holdout_ent_clicks.get(ent_key, 0) + clk
-            holdout_ent_orders[ent_key] = holdout_ent_orders.get(ent_key, 0) + ord_cnt
-
-    # Filter to canonical entity universe with realized holdout_clicks >= 1
-    n_universe = len(universe.campaign_ids)
-    eval_indices = [
-        u_idx
-        for u_idx in range(n_universe)
-        if holdout_ent_clicks.get((universe.campaign_ids[u_idx], universe.search_terms[u_idx]), 0)
-        >= 1
-    ]
-    eval_indices.sort(
-        key=lambda u_idx: (universe.campaign_ids[u_idx], universe.search_terms[u_idx])
+    (
+        tr_c,
+        tr_o,
+        loo_clu_c,
+        loo_clu_o,
+        loo_sku_c,
+        loo_sku_o,
+        loo_ds_c,
+        loo_ds_o,
+        ho_c,
+        ho_o,
+    ) = _prepare_calibration_split_arrays(
+        snapshot=snapshot,
+        universe=universe,
+        telemetry=telemetry,
+        split_ratio=split_ratio,
+        thin_click_threshold=thin_click_threshold,
+        access_context=access_context,
     )
-
-    m = len(eval_indices)
-    if m == 0:
-        raise AdquantError(
-            ErrorCode.INVALID_INPUT,
-            "No entities with holdout clicks >= 1 found after split timestamp",
-            details={
-                "snapshot_id": str(snapshot.snapshot_id),
-                "split_ts": split_ts.isoformat(),
-            },
-        )
-
-    tr_c = np.empty(m, dtype=np.int64)
-    tr_o = np.empty(m, dtype=np.int64)
-    loo_clu_c = np.empty(m, dtype=np.int64)
-    loo_clu_o = np.empty(m, dtype=np.int64)
-    loo_sku_c = np.empty(m, dtype=np.int64)
-    loo_sku_o = np.empty(m, dtype=np.int64)
-    loo_ds_c = np.empty(m, dtype=np.int64)
-    loo_ds_o = np.empty(m, dtype=np.int64)
-    ho_c = np.empty(m, dtype=np.int64)
-    ho_o = np.empty(m, dtype=np.int64)
-
-    for pos, u_idx in enumerate(eval_indices):
-        cid = universe.campaign_ids[u_idx]
-        term = universe.search_terms[u_idx]
-        sku_id = universe.sku_ids[u_idx]
-        clu_key = (sku_id, universe.cluster_ids[u_idx])
-        ent_key = (cid, term)
-
-        ec = train_ent_clicks.get(ent_key, 0)
-        eo = train_ent_orders.get(ent_key, 0)
-        tr_c[pos] = ec
-        tr_o[pos] = eo
-
-        # Leave-one-out peer counts so entity's own training data is never double-counted
-        cc = max(0, train_clu_clicks.get(clu_key, 0) - ec)
-        co = min(cc, max(0, train_clu_orders.get(clu_key, 0) - eo))
-        sc = max(0, train_sku_clicks.get(sku_id, 0) - ec)
-        so = min(sc, max(0, train_sku_orders.get(sku_id, 0) - eo))
-        dc = max(0, train_ds_clicks - ec)
-        do = min(dc, max(0, train_ds_orders - eo))
-
-        loo_clu_c[pos] = cc
-        loo_clu_o[pos] = co
-        loo_sku_c[pos] = sc
-        loo_sku_o[pos] = so
-        loo_ds_c[pos] = dc
-        loo_ds_o[pos] = do
-
-        ho_c[pos] = holdout_ent_clicks[ent_key]
-        ho_o[pos] = holdout_ent_orders.get(ent_key, 0)
+    m = tr_c.size
 
     # 1. Naive empirical baseline: k_train / n_train (0.0 when n_train == 0)
     naive_preds = np.where(tr_c > 0, tr_o.astype(np.float64) / np.maximum(tr_c, 1), 0.0)
@@ -444,8 +361,13 @@ async def evaluate_cvr_calibration(
     settings: Settings | None = None,
     pg_repo: PostgresRepository | None = None,
     ch_repo: ClickHouseRepository | None = None,
+    access_context: AccessContext | None = None,
 ) -> CalibrationReport:
     """Run out-of-sample chronological CVR holdout evaluation on any sealed snapshot."""
+    ctx = access_context or AccessContext.local_unrestricted()
+    if snapshot_id is not None:
+        ctx.authorize_snapshot(snapshot_id)
+
     cfg = settings or get_settings()
     pg, ch, owns_pg, owns_ch = resolve_pg_ch(cfg, pg_repo=pg_repo, ch_repo=ch_repo)
 
@@ -456,6 +378,7 @@ async def evaluate_cvr_calibration(
 
     try:
         snapshot = await _resolve_sealed_snapshot(pg, cfg, snapshot_id)
+        ctx.authorize_snapshot(snapshot.snapshot_id)
         universe = await ch.read_entity_universe_arrays(snapshot.snapshot_id)
         telemetry = await ch.read_hourly_telemetry_arrays(
             snapshot.snapshot_id,
@@ -468,6 +391,326 @@ async def evaluate_cvr_calibration(
             telemetry=telemetry,
             split_ratio=split_ratio,
             thin_click_threshold=thin_click_threshold,
+            access_context=ctx,
+        )
+    finally:
+        if owns_ch:
+            ch.close()
+        if owns_pg:
+            await pg.close()
+
+
+def _prepare_calibration_split_arrays(
+    *,
+    snapshot: SnapshotRecord,
+    universe: EntityUniverseArrays,
+    telemetry: HourlyTelemetryArrays,
+    split_ratio: float,
+    thin_click_threshold: int,
+    access_context: AccessContext | None,
+) -> tuple[
+    NDArray[np.int64],
+    NDArray[np.int64],
+    NDArray[np.int64],
+    NDArray[np.int64],
+    NDArray[np.int64],
+    NDArray[np.int64],
+    NDArray[np.int64],
+    NDArray[np.int64],
+    NDArray[np.int64],
+    NDArray[np.int64],
+]:
+    if thin_click_threshold < 1:
+        raise AdquantError(
+            ErrorCode.INVALID_INPUT,
+            f"thin_click_threshold must be >= 1, got {thin_click_threshold}",
+        )
+    ctx = access_context or AccessContext.local_unrestricted()
+    ctx.authorize_snapshot(snapshot.snapshot_id)
+    has_entity_scope = (
+        ctx.allowed_campaign_ids is not None or ctx.allowed_sku_ids is not None
+    )
+    authorized_entities: set[tuple[UUID, str]] | None = None
+    if has_entity_scope:
+        authorized_entities = {
+            (universe.campaign_ids[u_idx], universe.search_terms[u_idx])
+            for u_idx in range(len(universe.campaign_ids))
+            if ctx.is_entity_authorized(
+                universe.campaign_ids[u_idx], universe.sku_ids[u_idx]
+            )
+        }
+        if not authorized_entities:
+            raise AdquantError(
+                ErrorCode.UNAUTHORIZED,
+                "Caller is not authorized to access entities in the requested snapshot",
+            )
+
+    train_start_ts = ensure_utc(snapshot.warmup_start_ts)
+    holdout_end_ts = ensure_utc(snapshot.eval_end_ts)
+    split_ts = compute_split_timestamp(train_start_ts, holdout_end_ts, split_ratio=split_ratio)
+
+    train_ent_clicks: dict[tuple[UUID, str], int] = {}
+    train_ent_orders: dict[tuple[UUID, str], int] = {}
+    train_clu_clicks: dict[tuple[str, str], int] = {}
+    train_clu_orders: dict[tuple[str, str], int] = {}
+    train_sku_clicks: dict[str, int] = {}
+    train_sku_orders: dict[str, int] = {}
+    train_ds_clicks = 0
+    train_ds_orders = 0
+    holdout_ent_clicks: dict[tuple[UUID, str], int] = {}
+    holdout_ent_orders: dict[tuple[UUID, str], int] = {}
+
+    for idx, raw_hr in enumerate(telemetry.hour_ts):
+        hr = ensure_utc(raw_hr)
+        if hr < train_start_ts or hr >= holdout_end_ts:
+            continue
+        cid = telemetry.campaign_ids[idx]
+        term = telemetry.search_terms[idx]
+        clk = int(telemetry.clicks[idx])
+        ord_cnt = int(telemetry.orders[idx])
+        ent_key = (cid, term)
+        if authorized_entities is not None and ent_key not in authorized_entities:
+            continue
+
+        if hr < split_ts:
+            sku_id = telemetry.sku_ids[idx]
+            clu_key = (sku_id, telemetry.cluster_ids[idx])
+            train_ent_clicks[ent_key] = train_ent_clicks.get(ent_key, 0) + clk
+            train_ent_orders[ent_key] = train_ent_orders.get(ent_key, 0) + ord_cnt
+            train_clu_clicks[clu_key] = train_clu_clicks.get(clu_key, 0) + clk
+            train_clu_orders[clu_key] = train_clu_orders.get(clu_key, 0) + ord_cnt
+            train_sku_clicks[sku_id] = train_sku_clicks.get(sku_id, 0) + clk
+            train_sku_orders[sku_id] = train_sku_orders.get(sku_id, 0) + ord_cnt
+            train_ds_clicks += clk
+            train_ds_orders += ord_cnt
+        else:
+            holdout_ent_clicks[ent_key] = holdout_ent_clicks.get(ent_key, 0) + clk
+            holdout_ent_orders[ent_key] = holdout_ent_orders.get(ent_key, 0) + ord_cnt
+
+    n_universe = len(universe.campaign_ids)
+    eval_indices = [
+        u_idx
+        for u_idx in range(n_universe)
+        if (
+            authorized_entities is None
+            or (universe.campaign_ids[u_idx], universe.search_terms[u_idx])
+            in authorized_entities
+        )
+        and holdout_ent_clicks.get((universe.campaign_ids[u_idx], universe.search_terms[u_idx]), 0)
+        >= 1
+    ]
+    eval_indices.sort(
+        key=lambda u_idx: (universe.campaign_ids[u_idx], universe.search_terms[u_idx])
+    )
+    m = len(eval_indices)
+    if m == 0:
+        raise AdquantError(
+            ErrorCode.INVALID_INPUT,
+            "No entities with holdout clicks >= 1 found after split timestamp",
+            details={"snapshot_id": str(snapshot.snapshot_id), "split_ts": split_ts.isoformat()},
+        )
+
+    tr_c = np.empty(m, dtype=np.int64)
+    tr_o = np.empty(m, dtype=np.int64)
+    loo_clu_c = np.empty(m, dtype=np.int64)
+    loo_clu_o = np.empty(m, dtype=np.int64)
+    loo_sku_c = np.empty(m, dtype=np.int64)
+    loo_sku_o = np.empty(m, dtype=np.int64)
+    loo_ds_c = np.empty(m, dtype=np.int64)
+    loo_ds_o = np.empty(m, dtype=np.int64)
+    ho_c = np.empty(m, dtype=np.int64)
+    ho_o = np.empty(m, dtype=np.int64)
+
+    for pos, u_idx in enumerate(eval_indices):
+        cid = universe.campaign_ids[u_idx]
+        term = universe.search_terms[u_idx]
+        sku_id = universe.sku_ids[u_idx]
+        clu_key = (sku_id, universe.cluster_ids[u_idx])
+        ent_key = (cid, term)
+
+        ec = train_ent_clicks.get(ent_key, 0)
+        eo = train_ent_orders.get(ent_key, 0)
+        tr_c[pos] = ec
+        tr_o[pos] = eo
+        cc = max(0, train_clu_clicks.get(clu_key, 0) - ec)
+        co = min(cc, max(0, train_clu_orders.get(clu_key, 0) - eo))
+        sc = max(0, train_sku_clicks.get(sku_id, 0) - ec)
+        so = min(sc, max(0, train_sku_orders.get(sku_id, 0) - eo))
+        dc = max(0, train_ds_clicks - ec)
+        do = min(dc, max(0, train_ds_orders - eo))
+        loo_clu_c[pos], loo_clu_o[pos] = cc, co
+        loo_sku_c[pos], loo_sku_o[pos] = sc, so
+        loo_ds_c[pos], loo_ds_o[pos] = dc, do
+        ho_c[pos] = holdout_ent_clicks[ent_key]
+        ho_o[pos] = holdout_ent_orders.get(ent_key, 0)
+
+    return (
+        tr_c,
+        tr_o,
+        loo_clu_c,
+        loo_clu_o,
+        loo_sku_c,
+        loo_sku_o,
+        loo_ds_c,
+        loo_ds_o,
+        ho_c,
+        ho_o,
+    )
+
+
+def evaluate_prior_strength_sensitivity_from_arrays(
+    *,
+    snapshot: SnapshotRecord,
+    universe: EntityUniverseArrays,
+    telemetry: HourlyTelemetryArrays,
+    prior_strengths: Sequence[float] = DEFAULT_PRIOR_STRENGTH_SWEEP,
+    split_ratio: float = 0.7,
+    thin_click_threshold: int = 10,
+    access_context: AccessContext | None = None,
+) -> list[PriorSensitivityPoint]:
+    """Sweep empirical-Bayes prior strength M to quantify bias-variance across click strata."""
+    if not prior_strengths:
+        raise AdquantError(ErrorCode.INVALID_INPUT, "prior_strengths must be non-empty")
+    for strength in prior_strengths:
+        if not math.isfinite(strength) or strength <= 0.0:
+            raise AdquantError(
+                ErrorCode.INVALID_INPUT,
+                f"Each prior_strength must be finite and > 0, got {strength}",
+            )
+
+    (
+        tr_c,
+        tr_o,
+        loo_clu_c,
+        loo_clu_o,
+        loo_sku_c,
+        loo_sku_o,
+        loo_ds_c,
+        loo_ds_o,
+        ho_c,
+        ho_o,
+    ) = _prepare_calibration_split_arrays(
+        snapshot=snapshot,
+        universe=universe,
+        telemetry=telemetry,
+        split_ratio=split_ratio,
+        thin_click_threshold=thin_click_threshold,
+        access_context=access_context,
+    )
+    m = tr_c.size
+    all_mask = np.ones(m, dtype=bool)
+    thin_mask = tr_c < thin_click_threshold
+    high_mask = ~thin_mask
+
+    naive_preds = np.where(tr_c > 0, tr_o.astype(np.float64) / np.maximum(tr_c, 1), 0.0)
+    naive_thin = _compute_stratum_metrics(
+        stratum="thin_data",
+        preds=naive_preds,
+        holdout_clicks=ho_c,
+        holdout_orders=ho_o,
+        mask=thin_mask,
+    )
+    naive_high = _compute_stratum_metrics(
+        stratum="high_volume",
+        preds=naive_preds,
+        holdout_clicks=ho_c,
+        holdout_orders=ho_o,
+        mask=high_mask,
+    )
+
+    points: list[PriorSensitivityPoint] = []
+    for strength in prior_strengths:
+        preds = estimate_cvr(
+            clicks=tr_c,
+            orders=tr_o,
+            cluster_clicks=loo_clu_c,
+            cluster_orders=loo_clu_o,
+            sku_clicks=loo_sku_c,
+            sku_orders=loo_sku_o,
+            dataset_clicks=loo_ds_c,
+            dataset_orders=loo_ds_o,
+            prior_strength=float(strength),
+            pricing_mode="posterior_mean",
+        ).posterior_mean
+        all_m = _compute_stratum_metrics(
+            stratum="all",
+            preds=preds,
+            holdout_clicks=ho_c,
+            holdout_orders=ho_o,
+            mask=all_mask,
+        )
+        thin_m = _compute_stratum_metrics(
+            stratum="thin_data",
+            preds=preds,
+            holdout_clicks=ho_c,
+            holdout_orders=ho_o,
+            mask=thin_mask,
+        )
+        high_m = _compute_stratum_metrics(
+            stratum="high_volume",
+            preds=preds,
+            holdout_clicks=ho_c,
+            holdout_orders=ho_o,
+            mask=high_mask,
+        )
+        points.append(
+            PriorSensitivityPoint(
+                prior_strength=float(strength),
+                all_entities=all_m,
+                thin_data=thin_m,
+                high_volume=high_m,
+                thin_brier_reduction_pct=_pct_reduction(naive_thin.brier_score, thin_m.brier_score),
+                thin_log_loss_reduction_pct=_pct_reduction(naive_thin.log_loss, thin_m.log_loss),
+                high_volume_brier_reduction_pct=_pct_reduction(
+                    naive_high.brier_score, high_m.brier_score
+                ),
+                high_volume_log_loss_reduction_pct=_pct_reduction(
+                    naive_high.log_loss, high_m.log_loss
+                ),
+            )
+        )
+    return points
+
+
+async def evaluate_prior_strength_sensitivity(
+    *,
+    snapshot_id: UUID | None = None,
+    prior_strengths: Sequence[float] = DEFAULT_PRIOR_STRENGTH_SWEEP,
+    split_ratio: float = 0.7,
+    thin_click_threshold: int = 10,
+    settings: Settings | None = None,
+    pg_repo: PostgresRepository | None = None,
+    ch_repo: ClickHouseRepository | None = None,
+    access_context: AccessContext | None = None,
+) -> list[PriorSensitivityPoint]:
+    """Run out-of-sample prior-strength M sensitivity sweep on any sealed snapshot."""
+    ctx = access_context or AccessContext.local_unrestricted()
+    if snapshot_id is not None:
+        ctx.authorize_snapshot(snapshot_id)
+
+    cfg = settings or get_settings()
+    pg, ch, owns_pg, owns_ch = resolve_pg_ch(cfg, pg_repo=pg_repo, ch_repo=ch_repo)
+    if owns_pg:
+        await pg.open()
+    if owns_ch:
+        ch.open()
+    try:
+        snapshot = await _resolve_sealed_snapshot(pg, cfg, snapshot_id)
+        ctx.authorize_snapshot(snapshot.snapshot_id)
+        universe = await ch.read_entity_universe_arrays(snapshot.snapshot_id)
+        telemetry = await ch.read_hourly_telemetry_arrays(
+            snapshot.snapshot_id,
+            ensure_utc(snapshot.warmup_start_ts),
+            ensure_utc(snapshot.eval_end_ts),
+        )
+        return evaluate_prior_strength_sensitivity_from_arrays(
+            snapshot=snapshot,
+            universe=universe,
+            telemetry=telemetry,
+            prior_strengths=prior_strengths,
+            split_ratio=split_ratio,
+            thin_click_threshold=thin_click_threshold,
+            access_context=ctx,
         )
     finally:
         if owns_ch:

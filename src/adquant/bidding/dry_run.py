@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import platform
 import time
@@ -302,6 +303,8 @@ async def run_dry_run(
         candidate_run_id = uuid4()
         baseline_registered = False
         candidate_registered = False
+        baseline_completed = False
+        candidate_completed = False
         b_persisted = 0
         c_persisted = 0
 
@@ -488,6 +491,7 @@ async def run_dry_run(
                 actual_row_count=b_ver.verified_rows,
                 output_checksum=b_ver.checksum,
             )
+            baseline_completed = True
 
             c_ver = await ch.insert_bid_decisions(candidate_run_id, candidate_rows)
             c_persisted = c_ver.verified_rows
@@ -497,6 +501,7 @@ async def run_dry_run(
                 actual_row_count=c_ver.verified_rows,
                 output_checksum=c_ver.checksum,
             )
+            candidate_completed = True
             audit_write_ms = (time.perf_counter() - t_write_start) * 1000.0
 
             t_diff_start = time.perf_counter()
@@ -563,32 +568,34 @@ async def run_dry_run(
                 else ErrorCode.DEPENDENCY_UNAVAILABLE.value
             )
             err_msg = str(exc) or exc.__class__.__name__
-            if candidate_registered:
-                with contextlib.suppress(Exception):
-                    cand_state = await pg.get_run(candidate_run_id)
-                    if cand_state.status == "running":
-                        await pg.fail_run(
+            if candidate_registered and not candidate_completed:
+                with contextlib.suppress(BaseException):
+                    await asyncio.shield(
+                        pg.fail_run(
                             run_id=candidate_run_id,
                             error_code=err_code,
                             error_message=err_msg,
                             actual_row_count=c_persisted,
                         )
-            if baseline_registered:
-                with contextlib.suppress(Exception):
-                    base_state = await pg.get_run(baseline_run_id)
-                    if base_state.status == "running":
-                        await pg.fail_run(
+                    )
+            if baseline_registered and not baseline_completed:
+                with contextlib.suppress(BaseException):
+                    await asyncio.shield(
+                        pg.fail_run(
                             run_id=baseline_run_id,
                             error_code=err_code,
                             error_message=err_msg,
                             actual_row_count=b_persisted,
                         )
-            with contextlib.suppress(Exception):
-                await pg.fail_run(
-                    run_id=comp_rec.run_id,
-                    error_code=err_code,
-                    error_message=err_msg,
-                    actual_row_count=b_persisted + c_persisted,
+                    )
+            with contextlib.suppress(BaseException):
+                await asyncio.shield(
+                    pg.fail_run(
+                        run_id=comp_rec.run_id,
+                        error_code=err_code,
+                        error_message=err_msg,
+                        actual_row_count=b_persisted + c_persisted,
+                    )
                 )
             raise
     finally:
@@ -663,6 +670,14 @@ async def compare_existing_dry_runs(
                 },
             )
 
+        if cand_run.policy_version is None:
+            raise AdquantError(
+                ErrorCode.INCOMPATIBLE_RUNS,
+                "Candidate run is missing policy_version",
+                details={"candidate_run_id": str(candidate_run_id)},
+            )
+        cand_policy = PolicyConfig.from_db_record(await pg.get_policy(cand_run.policy_version))
+
         t_load = time.perf_counter()
         baseline_rows = await ch.read_bid_decisions(baseline_run_id)
         candidate_rows = await ch.read_bid_decisions(candidate_run_id)
@@ -710,10 +725,10 @@ async def compare_existing_dry_runs(
             obs_spend = spend_map.get((hr, row.campaign_id, row.search_term), 0)
             days_cover = cover_map.get((hr, row.sku_id, row.campaign_id))
             if days_cover is not None:
-                if days_cover < 3.0:
+                if days_cover < cand_policy.inventory_emergency_days:
                     emerg_hrs += 1
                     emerg_spend += obs_spend
-                elif days_cover < 14.0:
+                elif days_cover < cand_policy.inventory_soft_days:
                     soft_hrs += 1
             init_bid = init_bid_map.get((row.campaign_id, row.search_term), row.previous_bid_cents)
             if (
@@ -748,8 +763,8 @@ async def compare_existing_dry_runs(
             mean_bid_change_pct=round(float(np.mean(pct_arr)), 4) if pct_arr.size else 0.0,
             median_bid_change_pct=round(float(np.median(pct_arr)), 4) if pct_arr.size else 0.0,
             high_click_threshold=10,
-            emergency_days_threshold=3.0,
-            soft_days_threshold=14.0,
+            emergency_days_threshold=cand_policy.inventory_emergency_days,
+            soft_days_threshold=cand_policy.inventory_soft_days,
         )
 
         entity_count = len({(r.campaign_id, r.search_term) for r in baseline_rows})

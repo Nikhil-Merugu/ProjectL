@@ -478,9 +478,13 @@ async def load_frozen_features_for_hour(
     window_start = hour_utc - timedelta(days=30)
 
     universe = await ch_repo.read_entity_universe_arrays(snapshot.snapshot_id)
-    telemetry = await ch_repo.read_hourly_telemetry_arrays(
-        snapshot.snapshot_id, window_start, hour_utc
-    )
+    window_reader = getattr(ch_repo, "read_window_telemetry_arrays", None)
+    if callable(window_reader):
+        telemetry = await window_reader(snapshot.snapshot_id, window_start, hour_utc)
+    else:
+        telemetry = await ch_repo.read_hourly_telemetry_arrays(
+            snapshot.snapshot_id, window_start, hour_utc
+        )
     operational = await ch_repo.read_operational_snapshots_at_hour(
         snapshot.snapshot_id, hour_utc
     )
@@ -552,7 +556,7 @@ class _HourTelemetryBucket:
     camp_indices: NDArray[np.int64]
     clicks: NDArray[np.int64]
     orders: NDArray[np.int64]
-    revenue_cents: NDArray[np.float64]
+    revenue_cents: NDArray[np.int64]
     spend_cents: NDArray[np.float64]
 
 
@@ -649,7 +653,7 @@ class ReplayFeatureStepper:
         self._n_camps = len(unique_camps)
 
         # Bucket telemetry rows by hour offset from warmup_start_ts
-        raw_buckets: dict[int, list[tuple[int, int, int, int, int, int, float, float]]] = {}
+        raw_buckets: dict[int, list[tuple[int, int, int, int, int, int, int, float]]] = {}
         total_span_hours = self.warmup_hours + self.total_eval_hours
         for idx, hr_raw in enumerate(telemetry.hour_ts):
             hr = ensure_utc(hr_raw)
@@ -672,7 +676,7 @@ class ReplayFeatureStepper:
                     cp_i,
                     int(telemetry.clicks[idx]),
                     int(telemetry.orders[idx]),
-                    float(telemetry.revenue_cents[idx]),
+                    int(telemetry.revenue_cents[idx]),
                     float(telemetry.spend_cents[idx]),
                 )
             )
@@ -686,7 +690,7 @@ class ReplayFeatureStepper:
                 camp_indices=np.array([r[3] for r in rows], dtype=np.int64),
                 clicks=np.array([r[4] for r in rows], dtype=np.int64),
                 orders=np.array([r[5] for r in rows], dtype=np.int64),
-                revenue_cents=np.array([r[6] for r in rows], dtype=np.float64),
+                revenue_cents=np.array([r[6] for r in rows], dtype=np.int64),
                 spend_cents=np.array([r[7] for r in rows], dtype=np.float64),
             )
 
@@ -701,7 +705,7 @@ class ReplayFeatureStepper:
         # Running 30-day accumulators initialized over [warmup_start_ts, start_ts)
         self._ent_clicks = np.zeros(n_universe, dtype=np.int64)
         self._ent_orders = np.zeros(n_universe, dtype=np.int64)
-        self._ent_rev = np.zeros(n_universe, dtype=np.float64)
+        self._ent_rev = np.zeros(n_universe, dtype=np.int64)
         self._clu_clicks = np.zeros(self._n_clusters, dtype=np.int64)
         self._clu_orders = np.zeros(self._n_clusters, dtype=np.int64)
         self._sku_clicks = np.zeros(self._n_skus, dtype=np.int64)
@@ -841,7 +845,7 @@ class ReplayFeatureStepper:
             sku_orders=loo_sku_o,
             dataset_clicks=loo_ds_c,
             dataset_orders=loo_ds_o,
-            attributed_revenue_cents=self._ent_rev.copy(),
+            attributed_revenue_cents=self._ent_rev.astype(np.float64),
             price_cents=price,
             cogs_cents=cogs,
             fulfillment_fee_cents=fee,

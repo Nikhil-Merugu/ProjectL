@@ -4,6 +4,7 @@ import csv
 import io
 import math
 import re
+from collections.abc import Sequence
 from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
@@ -195,19 +196,60 @@ def read_tabular_records(
 
 
 _EXCEL_SERIAL_RE = re.compile(r"^\d{5}(?:\.0+)?$")
+_SLASH_DATE_RE = re.compile(r"^(\d{1,2})/(\d{1,2})/(\d{4})$")
+_USD_TOKEN_RE = re.compile(r"(?i)\busd\b")
+_US_THOUSANDS_DOT_RE = re.compile(r"^[+-]?\d{1,3}(?:,\d{3})+\.\d+$")
+_EU_THOUSANDS_COMMA_RE = re.compile(r"^[+-]?\d{1,3}(?:\.\d{3})+,\d+$")
+_US_THOUSANDS_ONLY_RE = re.compile(r"^[+-]?\d{1,3}(?:,\d{3})+$")
+_EU_THOUSANDS_ONLY_RE = re.compile(r"^[+-]?\d{1,3}(?:\.\d{3})+$")
+_PLAIN_INT_RE = re.compile(r"^[+-]?\d+$")
 
 
-def _parse_date(raw: str, *, field_name: str, row_num: int) -> date:
+def _infer_slash_date_order(raw_values: Sequence[str]) -> Literal["mdy", "dmy"]:
+    saw_first_gt12 = False
+    saw_second_gt12 = False
+    for raw in raw_values:
+        m = _SLASH_DATE_RE.match(raw.strip())
+        if not m:
+            continue
+        first = int(m.group(1))
+        second = int(m.group(2))
+        if first > 12:
+            saw_first_gt12 = True
+        if second > 12:
+            saw_second_gt12 = True
+    if saw_first_gt12 and saw_second_gt12:
+        raise AdquantError(
+            ErrorCode.INVALID_INPUT,
+            "Conflicting slash date formats: mixed %m/%d/%Y and %d/%m/%Y values",
+        )
+    if saw_first_gt12:
+        return "dmy"
+    return "mdy"
+
+
+def _parse_date(
+    raw: str,
+    *,
+    field_name: str,
+    row_num: int,
+    slash_order: Literal["mdy", "dmy"] | None = None,
+) -> date:
     cleaned = raw.strip()
     if not cleaned:
         raise AdquantError(
             ErrorCode.INVALID_INPUT,
             f"Empty date in column '{field_name}' at row {row_num}",
         )
+    if slash_order == "dmy":
+        slash_fmts: tuple[str, ...] = ("%d/%m/%Y",)
+    elif slash_order == "mdy":
+        slash_fmts = ("%m/%d/%Y",)
+    else:
+        slash_fmts = ("%m/%d/%Y", "%d/%m/%Y")
     for fmt in (
         "%Y-%m-%d",
-        "%m/%d/%Y",
-        "%d/%m/%Y",
+        *slash_fmts,
         "%Y/%m/%d",
         "%d.%m.%Y",
         "%b %d, %Y",
@@ -251,8 +293,46 @@ def _parse_int(raw: str, *, field_name: str, row_num: int) -> int:
     return int(dec.to_integral_value(rounding=ROUND_HALF_UP))
 
 
+def _invalid_currency_error(raw: str, field_name: str, row_num: int) -> AdquantError:
+    return AdquantError(
+        ErrorCode.INVALID_INPUT,
+        f"Invalid currency value '{raw}' in column '{field_name}' at row {row_num}",
+    )
+
+
+def _normalize_currency_number(
+    cleaned: str, *, raw: str, field_name: str, row_num: int
+) -> str:
+    has_comma = "," in cleaned
+    has_dot = "." in cleaned
+    if has_comma and has_dot:
+        if cleaned.rfind(".") > cleaned.rfind(","):
+            if not _US_THOUSANDS_DOT_RE.match(cleaned):
+                raise _invalid_currency_error(raw, field_name, row_num)
+            return cleaned.replace(",", "")
+        if not _EU_THOUSANDS_COMMA_RE.match(cleaned):
+            raise _invalid_currency_error(raw, field_name, row_num)
+        return cleaned.replace(".", "").replace(",", ".")
+    if has_comma:
+        if cleaned.count(",") > 1:
+            if not _US_THOUSANDS_ONLY_RE.match(cleaned):
+                raise _invalid_currency_error(raw, field_name, row_num)
+            return cleaned.replace(",", "")
+        int_part, frac_part = cleaned.split(",", 1)
+        if _PLAIN_INT_RE.match(int_part) and frac_part.isdigit() and len(frac_part) in (1, 2):
+            return f"{int_part}.{frac_part}"
+        if _US_THOUSANDS_ONLY_RE.match(cleaned):
+            return cleaned.replace(",", "")
+        raise _invalid_currency_error(raw, field_name, row_num)
+    if cleaned.count(".") > 1:
+        if not _EU_THOUSANDS_ONLY_RE.match(cleaned):
+            raise _invalid_currency_error(raw, field_name, row_num)
+        return cleaned.replace(".", "")
+    return cleaned
+
+
 def _parse_currency_cents(raw: str, *, field_name: str, row_num: int) -> int:
-    cleaned = raw.strip().replace("$", "").replace(",", "").replace("USD", "").strip()
+    cleaned = _USD_TOKEN_RE.sub("", raw).replace("$", "").strip()
     if not cleaned:
         return 0
     if any(ch.isalpha() for ch in cleaned):
@@ -260,8 +340,11 @@ def _parse_currency_cents(raw: str, *, field_name: str, row_num: int) -> int:
             ErrorCode.INVALID_INPUT,
             f"Unsupported non-USD currency expression '{raw}' in '{field_name}' at row {row_num}",
         )
+    normalized = _normalize_currency_number(
+        cleaned, raw=raw, field_name=field_name, row_num=row_num
+    )
     try:
-        dec = Decimal(cleaned)
+        dec = Decimal(normalized)
     except InvalidOperation as exc:
         raise AdquantError(
             ErrorCode.INVALID_INPUT,
@@ -530,6 +613,12 @@ def _parse_search_term_report_records(
     parsed_rows: list[dict[str, Any]] = []
     min_date: date | None = None
     max_date: date | None = None
+    all_date_values = [
+        str(row.get(col) or "")
+        for row in report_records
+        for col in (start_date_col, end_date_col)
+    ]
+    slash_order = _infer_slash_date_order(all_date_values)
 
     for row_idx, row in enumerate(report_records, start=2):
         if currency_col is not None:
@@ -541,10 +630,16 @@ def _parse_search_term_report_records(
                 )
 
         s_date = _parse_date(
-            row.get(start_date_col) or "", field_name=start_date_col, row_num=row_idx
+            row.get(start_date_col) or "",
+            field_name=start_date_col,
+            row_num=row_idx,
+            slash_order=slash_order,
         )
         e_date = _parse_date(
-            row.get(end_date_col) or "", field_name=end_date_col, row_num=row_idx
+            row.get(end_date_col) or "",
+            field_name=end_date_col,
+            row_num=row_idx,
+            slash_order=slash_order,
         )
         if e_date < s_date:
             raise AdquantError(

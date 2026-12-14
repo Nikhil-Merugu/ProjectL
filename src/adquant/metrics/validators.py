@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from uuid import UUID
 
-from adquant.db.models import ensure_utc
+from adquant.db.models import SnapshotRecord, ensure_utc
 from adquant.errors import AdquantError, ErrorCode
 
 MAX_ANALYTICS_WINDOW_DAYS = 90
@@ -18,6 +18,7 @@ class AccessContext:
     allowed_campaign_ids: frozenset[UUID] | None = None
     allowed_sku_ids: frozenset[str] | None = None
     allowed_run_ids: frozenset[UUID] | None = None
+    allowed_snapshot_ids: frozenset[UUID] | None = None
 
     @classmethod
     def local_unrestricted(cls) -> AccessContext:
@@ -46,6 +47,41 @@ class AccessContext:
                 ErrorCode.UNAUTHORIZED,
                 "Caller is not authorized to access the requested run",
             )
+
+    def authorize_snapshot(self, snapshot_id: UUID) -> None:
+        if (
+            self.allowed_snapshot_ids is not None
+            and snapshot_id not in self.allowed_snapshot_ids
+        ):
+            raise AdquantError(
+                ErrorCode.UNAUTHORIZED,
+                "Caller is not authorized to access the requested snapshot",
+            )
+
+    def is_entity_authorized(self, campaign_id: UUID, sku_id: str) -> bool:
+        if (
+            self.allowed_campaign_ids is not None
+            and campaign_id not in self.allowed_campaign_ids
+        ):
+            return False
+        return not (self.allowed_sku_ids is not None and sku_id not in self.allowed_sku_ids)
+
+    def snapshot_in_scope(self, snapshot: SnapshotRecord) -> bool:
+        """Return True if snapshot is visible under snapshot/campaign access scope."""
+        if (
+            self.allowed_snapshot_ids is not None
+            and snapshot.snapshot_id not in self.allowed_snapshot_ids
+        ):
+            return False
+        if self.allowed_campaign_ids is not None:
+            cnames = snapshot.manifest_json.get("campaign_names")
+            if isinstance(cnames, dict) and cnames:
+                allowed_str = {str(cid) for cid in self.allowed_campaign_ids}
+                if not any(cid in allowed_str for cid in cnames):
+                    return False
+            elif self.allowed_snapshot_ids is None:
+                return False
+        return True
 
 
 def validate_uuid(value: UUID | str, *, field_name: str) -> UUID:

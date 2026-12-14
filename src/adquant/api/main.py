@@ -13,6 +13,7 @@ from uuid import uuid4
 from fastapi import Depends, FastAPI, Query, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import ValidationError
 
 from adquant.agent.investigator import investigate_question
 from adquant.agent.models import (
@@ -37,6 +38,7 @@ from adquant.bidding.models import CalibrationReport, DryRunDiffReport, DryRunRe
 from adquant.config import Settings, get_settings
 from adquant.db.clickhouse import ClickHouseRepository
 from adquant.db.local_session import resolve_pg_ch
+from adquant.db.models import ensure_utc
 from adquant.db.postgres import PostgresRepository
 from adquant.errors import AdquantError, ErrorCode
 from adquant.ingest.bulksheet_exporter import export_run_bulksheet_bytes
@@ -67,6 +69,25 @@ from adquant.metrics.semantic_layer import get_campaign_profitability
 from adquant.metrics.validators import AccessContext, validate_uuid
 from adquant.simulator.generator import seed_dataset
 
+logger = logging.getLogger(__name__)
+
+_DEPENDENCY_ERR_MODULES = (
+    "psycopg",
+    "clickhouse_connect",
+    "httpx",
+    "httpcore",
+    "urllib3",
+    "anyio",
+    "ssl",
+    "socket",
+)
+_MOCK_OUTAGE_MARKERS = (
+    "postgresql://",
+    "clickhouse://",
+    "connection dropped",
+    "dependency unavailable",
+)
+
 
 def _status_for_error(exc: AdquantError) -> int:
     if exc.code == ErrorCode.INVALID_INPUT:
@@ -84,7 +105,59 @@ def _status_for_error(exc: AdquantError) -> int:
         ErrorCode.SNAPSHOT_INCOMPLETE,
     }:
         return status.HTTP_409_CONFLICT
+    if exc.code == ErrorCode.INTERNAL_ERROR:
+        return status.HTTP_500_INTERNAL_SERVER_ERROR
     return status.HTTP_503_SERVICE_UNAVAILABLE
+
+
+def _is_dependency_exception(exc: Exception) -> bool:
+    if isinstance(exc, (OSError, TimeoutError, ConnectionError)):
+        return True
+    if type(exc).__module__.startswith(_DEPENDENCY_ERR_MODULES):
+        return True
+    if isinstance(exc, RuntimeError):
+        msg_lower = str(exc).lower()
+        return any(marker in msg_lower for marker in _MOCK_OUTAGE_MARKERS)
+    return False
+
+
+def _classify_unexpected_error(exc: Exception) -> tuple[int, AdquantError]:
+    if isinstance(exc, ValidationError):
+        safe_errors: list[dict[str, Any]] = [
+            {
+                "loc": list(err.get("loc", ())),
+                "msg": str(err.get("msg", "Invalid value")),
+                "type": str(err.get("type", "value_error")),
+            }
+            for err in exc.errors()
+        ]
+        return (
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            AdquantError(
+                ErrorCode.INVALID_INPUT,
+                "Request validation failed",
+                details={"errors": safe_errors},
+                retryable=False,
+            ),
+        )
+    if _is_dependency_exception(exc):
+        return (
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            AdquantError(
+                ErrorCode.DEPENDENCY_UNAVAILABLE,
+                "Service dependency unavailable",
+                retryable=True,
+            ),
+        )
+    logger.exception("Unhandled internal error", exc_info=exc)
+    return (
+        status.HTTP_500_INTERNAL_SERVER_ERROR,
+        AdquantError(
+            ErrorCode.INTERNAL_ERROR,
+            "Internal server error",
+            retryable=False,
+        ),
+    )
 
 
 def _request_id(request: Request) -> str:
@@ -204,14 +277,10 @@ def create_app(
                 status_code=_status_for_error(exc),
                 content=exc.to_payload(_request_id(request)),
             )
-        except Exception:
-            err_obj = AdquantError(
-                ErrorCode.DEPENDENCY_UNAVAILABLE,
-                "Service dependency unavailable",
-                retryable=True,
-            )
+        except Exception as exc:
+            code_status, err_obj = _classify_unexpected_error(exc)
             return JSONResponse(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                status_code=code_status,
                 content=err_obj.to_payload(_request_id(request)),
             )
 
@@ -248,15 +317,10 @@ def create_app(
 
     @fastapi_app.exception_handler(Exception)
     async def handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
-        _ = exc
         rid = _request_id(request)
-        err_obj = AdquantError(
-            ErrorCode.DEPENDENCY_UNAVAILABLE,
-            "Service dependency unavailable",
-            retryable=True,
-        )
+        code_status, err_obj = _classify_unexpected_error(exc)
         return JSONResponse(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            status_code=code_status,
             content=err_obj.to_payload(rid),
         )
 
@@ -403,6 +467,7 @@ def create_app(
 
     @fastapi_app.get("/v1/metrics/calibration", response_model=CalibrationReport)
     async def get_cvr_calibration_endpoint(
+        ctx: Annotated[AccessContext, Depends(get_access_context)],
         snapshot_id: Annotated[
             str | None, Query(description="Optional sealed snapshot UUID.")
         ] = None,
@@ -414,13 +479,14 @@ def create_app(
             int,
             Query(ge=1, description="Training-click cutoff for thin-data stratum (default 10)."),
         ] = 10,
-        _ctx: Annotated[AccessContext, Depends(get_access_context)] = ...,  # type: ignore[assignment]
     ) -> CalibrationReport:
         snap_uuid = (
             validate_uuid(snapshot_id, field_name="snapshot_id")
             if snapshot_id is not None
             else None
         )
+        if snap_uuid is not None:
+            ctx.authorize_snapshot(snap_uuid)
         return await evaluate_cvr_calibration(
             snapshot_id=snap_uuid,
             split_ratio=split_ratio,
@@ -428,6 +494,7 @@ def create_app(
             settings=cfg,
             pg_repo=pg,
             ch_repo=ch,
+            access_context=ctx,
         )
 
     @fastapi_app.get("/v1/dry-run/compare", response_model=DryRunDiffReport)
@@ -471,7 +538,9 @@ def create_app(
             payload,
             default_econ,
             snap_name,
-        ) = await _extract_tabular_request_inputs(request)
+        ) = await _extract_tabular_request_inputs(
+            request, max_upload_bytes=cfg.max_upload_bytes
+        )
 
         return await import_tabular_snapshot(
             report_bytes=rep_bytes,
@@ -502,7 +571,9 @@ def create_app(
             payload,
             _default_econ,
             _snap_name,
-        ) = await _extract_tabular_request_inputs(request)
+        ) = await _extract_tabular_request_inputs(
+            request, max_upload_bytes=cfg.max_upload_bytes
+        )
 
         if payload.column_mapping:
             return inspect_uploaded_report(
@@ -704,7 +775,11 @@ def create_app(
             payload,
             default_econ,
             snap_name,
-        ) = await _extract_tabular_request_inputs(request)
+        ) = await _extract_tabular_request_inputs(
+            request, max_upload_bytes=cfg.max_upload_bytes
+        )
+        await pg.get_policy(payload.baseline_policy_version)
+        await pg.get_policy(payload.candidate_policy_version)
         sealed = await import_tabular_snapshot(
             report_bytes=rep_bytes,
             report_filename=rep_name,
@@ -777,11 +852,12 @@ def create_app(
 
     @fastapi_app.get("/v1/snapshots")
     async def get_snapshots_endpoint(
-        _ctx: Annotated[AccessContext, Depends(get_access_context)],
+        ctx: Annotated[AccessContext, Depends(get_access_context)],
         limit: Annotated[int, Query(ge=1, le=200)] = 50,
     ) -> list[dict[str, Any]]:
         snaps = await pg.list_snapshots(limit=limit)
-        return [s.model_dump(mode="json") for s in snaps]
+        scoped = [s for s in snaps if ctx.snapshot_in_scope(s)]
+        return [s.model_dump(mode="json") for s in scoped]
 
     @fastapi_app.get("/v1/runs")
     async def get_runs_endpoint(
@@ -800,6 +876,7 @@ def create_app(
         primary_reason: Annotated[str | None, Query()] = None,
         campaign_id: Annotated[str | None, Query()] = None,
         search_term: Annotated[str | None, Query()] = None,
+        decision_hour: Annotated[datetime | None, Query()] = None,
         offset: Annotated[int, Query(ge=0)] = 0,
         limit: Annotated[int, Query(ge=1, le=2000)] = 250,
     ) -> dict[str, Any]:
@@ -821,6 +898,9 @@ def create_app(
         if search_term is not None and search_term.strip():
             needle = search_term.strip().lower()
             filtered = [r for r in filtered if needle in r.search_term.lower()]
+        if decision_hour is not None:
+            target_hour = ensure_utc(decision_hour)
+            filtered = [r for r in filtered if ensure_utc(r.decision_hour) == target_hour]
 
         page = filtered[offset : offset + limit]
         return {

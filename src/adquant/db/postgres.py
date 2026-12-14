@@ -548,7 +548,8 @@ class PostgresRepository:
         error_code: str,
         error_message: str,
         actual_row_count: int = 0,
-    ) -> RunRecord:
+    ) -> RunRecord | None:
+        """Transition a running job to failed; returns None if missing or already finalized."""
         pool = self._require_pool()
         async with pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
             await cur.execute(
@@ -559,19 +560,13 @@ class PostgresRepository:
                     error_code = %s,
                     error_message = %s,
                     completed_at = now()
-                WHERE run_id = %s
+                WHERE run_id = %s AND status = 'running'
                 RETURNING *
                 """,
                 (actual_row_count, error_code, error_message, run_id),
             )
             row = await cur.fetchone()
-        if row is None:
-            raise AdquantError(
-                ErrorCode.NOT_FOUND,
-                f"Run '{run_id}' does not exist",
-                details={"run_id": str(run_id)},
-            )
-        return _row_to_run(row)
+        return _row_to_run(row) if row is not None else None
 
     async def get_run(self, run_id: UUID) -> RunRecord:
         pool = self._require_pool()

@@ -197,6 +197,16 @@ def render_markdown(
             f"- **Percentile Discipline:** Reported p50 (median), p95, and max timings discard "
             f"{warmup} warm-up iteration(s) and aggregate across {repeats} measured repetitions "
             f"(Tier A preserves 2 warm-up + 10 repetitions when run separately).",
+            "- **Per-Workload Memory Reporting:** When multiple Tier A workloads run together, "
+            "`Peak RSS (MiB)` is measured in an isolated single-tier child process so OS "
+            "working-set high-water marks from earlier tiers do not carry into smaller tiers.",
+            "- **50k Live E2E Bottleneck Profile:** In the `POST /v1/bidding/run` live path, "
+            "vectorized NumPy policy compute (`1.32s` p50) and ClickHouse batch insert (`1.81s` "
+            "p50) account for under 2% of wall time; the `109.4s` read/decode stage comes from "
+            "pulling `36,000,000` raw hourly rows (`50k x 720h`) into Python `UUID`/`datetime`/"
+            "`str` objects. Single-hour inference (`load_frozen_features_for_hour`) now uses "
+            "ClickHouse SQL `GROUP BY` pushdown (`read_window_telemetry_arrays`), shrinking "
+            "transferred rows up to 360x (`<= 100k` pre/post-midnight buckets).",
             "",
             "## Reproduction Command",
             "",

@@ -7,9 +7,11 @@ import hashlib
 import os
 import platform
 import socket
+import subprocess
+import sys
 import time
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -119,6 +121,31 @@ def _get_peak_rss_mb() -> float:
     usage = resource.getrusage(resource.RUSAGE_SELF)
     divisor = 1024.0 * 1024.0 if platform.system() == "Darwin" else 1024.0
     return round(usage.ru_maxrss / divisor, 2)
+
+
+def _measure_isolated_peak_rss_mb(tier: str) -> float | None:
+    """Measure per-workload OS peak RSS in a clean child process."""
+    cmd = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--tiers",
+        tier,
+        "--warmup",
+        "0",
+        "--repeats",
+        "1",
+        "--rss-probe",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        return None
+    for line in proc.stdout.splitlines():
+        if line.startswith("RSS_PROBE_MB="):
+            try:
+                return float(line.split("=", 1)[1].strip())
+            except ValueError:
+                return None
+    return None
 
 
 def _get_total_ram_gb() -> str:
@@ -852,6 +879,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional path to write Markdown report (e.g. BENCHMARKS.md).",
     )
+    parser.add_argument(
+        "--rss-probe",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
     args: Any = parser.parse_args(argv)
 
     existing_tier_a: str | None = None
@@ -894,6 +926,13 @@ def main(argv: list[str] | None = None) -> int:
                     warmup=args.warmup,
                     repetitions=args.repeats,
                 )
+            if args.rss_probe:
+                print(f"RSS_PROBE_MB={res.peak_rss_mb:.2f}", flush=True)
+                return 0
+            if len(args.tiers) > 1:
+                isolated_rss = _measure_isolated_peak_rss_mb(tier)
+                if isolated_rss is not None:
+                    res = replace(res, peak_rss_mb=isolated_rss)
             results.append(res)
             print(
                 f"[tier-a] tier={res.tier} p50={res.total_p50_ms:,.2f}ms "

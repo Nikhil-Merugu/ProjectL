@@ -35,6 +35,16 @@ BULKSHEET_COLUMNS: tuple[str, ...] = (
 )
 
 
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _safe_spreadsheet_cell(val: str) -> str:
+    """Neutralize CSV/Excel formula injection by prefixing leading formula characters with '."""
+    if val and val[0] in _FORMULA_PREFIXES:
+        return f"'{val}"
+    return val
+
+
 def _cents_to_decimal_dollars(cents: float | int) -> Decimal:
     dec = Decimal(str(cents))
     return (dec / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
@@ -83,9 +93,9 @@ def _prepare_export_rows(
                 "Customer Search Term",
                 operation,
                 str(row.campaign_id),
-                campaign_label,
-                row.cluster_id,
-                row.search_term,
+                _safe_spreadsheet_cell(campaign_label),
+                _safe_spreadsheet_cell(row.cluster_id),
+                _safe_spreadsheet_cell(row.search_term),
                 prev_dec,
                 rec_dec,
                 delta_dec,

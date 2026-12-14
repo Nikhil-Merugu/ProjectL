@@ -7,7 +7,7 @@ from email.parser import BytesParser
 from typing import Any
 
 from fastapi import Request
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from adquant.config import resolve_project_dir
 from adquant.errors import AdquantError, ErrorCode
@@ -27,7 +27,7 @@ class TabularIngestPayload(BaseModel):
     use_bundled_examples: bool = False
     baseline_policy_version: str = "v1"
     candidate_policy_version: str = "v2"
-    random_seed: int = 42
+    random_seed: int = Field(default=42, ge=0)
     default_price: Decimal | None = None
     default_margin_pct: Decimal | None = None
     default_inventory_units: int | None = None
@@ -57,11 +57,24 @@ def parse_multipart_upload(
             fname = part.get_filename()
             part_payload = part.get_payload(decode=True)
             if isinstance(name, str) and isinstance(part_payload, bytes):
+                if name in raw_parts:
+                    raise AdquantError(
+                        ErrorCode.INVALID_INPUT,
+                        f"Duplicate multipart field '{name}' is not allowed",
+                    )
                 raw_parts[name] = (part_payload, fname)
 
     def _text_field(k: str) -> str | None:
         item = raw_parts.get(k)
-        return item[0].decode("utf-8").strip() if item is not None else None
+        if item is None:
+            return None
+        try:
+            return item[0].decode("utf-8").strip()
+        except UnicodeDecodeError as exc:
+            raise AdquantError(
+                ErrorCode.INVALID_INPUT,
+                f"Multipart field '{k}' must be valid UTF-8 text",
+            ) from exc
 
     rep_entry = raw_parts.get("report_file") or raw_parts.get("search_term_file")
     econ_entry = raw_parts.get("economics_file") or raw_parts.get("sku_economics_file")
@@ -123,10 +136,10 @@ def parse_multipart_upload(
             ),
             column_mapping=parsed_col_map,
         )
-    except (ValueError, InvalidOperation) as exc:
+    except (ValueError, InvalidOperation, ValidationError) as exc:
         raise AdquantError(
             ErrorCode.INVALID_INPUT,
-            f"Invalid numeric ingest parameter: {exc}",
+            f"Invalid ingest parameter: {exc}",
         ) from exc
     return rep_bytes, rep_name, econ_bytes, econ_name, meta
 
@@ -143,8 +156,45 @@ def resolve_example_bytes() -> tuple[bytes, bytes]:
     return str_path.read_bytes(), econ_path.read_bytes()
 
 
+DEFAULT_MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+
+
+async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
+    """Read request body up to max_bytes, rejecting oversized uploads early."""
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            declared = int(content_length.strip())
+        except ValueError as exc:
+            raise AdquantError(
+                ErrorCode.INVALID_INPUT, "Invalid Content-Length header"
+            ) from exc
+        if declared < 0:
+            raise AdquantError(
+                ErrorCode.INVALID_INPUT, "Invalid negative Content-Length header"
+            )
+        if declared > max_bytes:
+            raise AdquantError(
+                ErrorCode.INVALID_INPUT,
+                f"Upload exceeds maximum allowed size of {max_bytes} bytes",
+            )
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > max_bytes:
+            raise AdquantError(
+                ErrorCode.INVALID_INPUT,
+                f"Upload exceeds maximum allowed size of {max_bytes} bytes",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 async def extract_tabular_request_inputs(
     request: Request,
+    *,
+    max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES,
 ) -> tuple[
     bytes,
     str,
@@ -155,7 +205,7 @@ async def extract_tabular_request_inputs(
     str | None,
 ]:
     ctype = request.headers.get("content-type", "")
-    raw_body = await request.body()
+    raw_body = await _read_bounded_body(request, max_upload_bytes)
     rep_bytes: bytes | None = None
     rep_name = "amazon_search_term_report.csv"
     econ_bytes: bytes | None = None
@@ -206,5 +256,11 @@ async def extract_tabular_request_inputs(
         defaults_kwargs["default_daily_budget"] = payload.default_daily_budget
     if payload.default_initial_bid is not None:
         defaults_kwargs["default_initial_bid"] = payload.default_initial_bid
-    default_econ = DefaultEconomicsParams(**defaults_kwargs)
+    try:
+        default_econ = DefaultEconomicsParams(**defaults_kwargs)
+    except ValidationError as exc:
+        raise AdquantError(
+            ErrorCode.INVALID_INPUT,
+            f"Invalid default economics parameters: {exc}",
+        ) from exc
     return rep_bytes, rep_name, econ_bytes, econ_name, payload, default_econ, snap_name

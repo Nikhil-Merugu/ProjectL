@@ -52,6 +52,8 @@ Generated at: `2026-12-10T09:42:14Z`
 
 - **Strict Two-Tier Separation:** Tier A reports pure `float64` NumPy + lookup-table policy compute throughput across full entity-hour workloads (`50,000` single-hour, `1,440,000` decisions/policy 30d `demo`, `36,000,000` 30d `full`, `108,000,000` 90d `full`). In-memory SHA-256 hashing is never conflated with ClickHouse network I/O.
 - **Percentile Discipline:** Tier A timings discard `2` warm-up iterations and aggregate across `10` measured repetitions; Tier B (loopback ASGI & live Docker PostgreSQL 16 + ClickHouse 24.11) timings discard `1` warm-up iteration and aggregate across `3` measured repetitions.
+- **Peak RSS High-Water Mark Note:** The `326.31 MiB` figures across all four Tier A rows from the `2026-12-10` run above reflect the OS process-wide peak working set high-water mark during sequential execution in a single process rather than per-tier isolation. `scripts/benchmark.py` now isolates Tier A memory probes per workload when regenerating multi-tier benchmarks (`uv run python scripts/benchmark.py --write-md BENCHMARKS.md`).
+- **50k Live E2E Bottleneck Analysis:** On the `2026-12-10` baseline, vectorized NumPy policy compute (`1.32s` p50) and ClickHouse batch insert (`1.81s` p50) are under 2% of the `176.19s` `POST /v1/bidding/run` p50, while `109.41s` (~62%) is raw-row serialization and Python `datetime`/`UUID`/`str` decoding across `36,000,000` hourly rows (`50,000` entities x `720h`). Pushing the 30-day trailing and intraday `SUM(...) GROUP BY` into ClickHouse SQL (`ClickHouseRepository.read_window_telemetry_arrays`, wired into `load_frozen_features_for_hour`) reduces transferred rows from `36,000,000` to `<= 100,000` (360x–720x wire reduction).
 
 ## Reproduction Command
 

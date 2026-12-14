@@ -1,5 +1,34 @@
     function adquantChatApp() {
       const SESSION_STORAGE_KEY = 'adquant_byok_session_v1';
+      const REMOTE_AUTH_STORAGE_KEY = 'adquant_remote_auth_token_v1';
+
+      function readStoredRemoteToken(explicitToken = '') {
+        if (explicitToken && String(explicitToken).trim()) {
+          return String(explicitToken).trim();
+        }
+        try {
+          if (typeof window !== 'undefined') {
+            if (window.__ADQUANT_REMOTE_AUTH_TOKEN__ && String(window.__ADQUANT_REMOTE_AUTH_TOKEN__).trim()) {
+              return String(window.__ADQUANT_REMOTE_AUTH_TOKEN__).trim();
+            }
+            const stored = window.sessionStorage?.getItem(REMOTE_AUTH_STORAGE_KEY);
+            if (stored && stored.trim()) {
+              return stored.trim();
+            }
+          }
+        } catch {}
+        return '';
+      }
+
+      async function apiFetch(url, options = {}, explicitToken = '') {
+        const token = readStoredRemoteToken(explicitToken);
+        const headers = { ...(options.headers || {}) };
+        const hasAuth = Object.keys(headers).some(k => k.toLowerCase() === 'authorization');
+        if (token && !hasAuth) {
+          headers['Authorization'] = `Bearer ${token}`;
+        }
+        return fetch(url, { ...options, headers });
+      }
 
       async function parseJsonResponse(resp, fallbackMsg) {
         const raw = await resp.text();
@@ -52,6 +81,14 @@
 
       function renderMarkdownSafe(text) {
         const lines = escapeHtml(text).split(/\r?\n/);
+        const tableSepRe = /^\|[\s:-]+\|/;
+        function isTableStart(idx) {
+          return (
+            idx + 1 < lines.length &&
+            lines[idx].trim().startsWith('|') &&
+            tableSepRe.test(lines[idx + 1].trim())
+          );
+        }
         const out = [];
         let i = 0;
         while (i < lines.length) {
@@ -59,7 +96,7 @@
           if (!line) { i++; continue; }
 
           // Markdown table
-          if (line.startsWith('|') && i + 1 < lines.length && /^\|[\s:-]+\|/.test(lines[i + 1].trim())) {
+          if (isTableStart(i)) {
             const headers = line.split('|').slice(1, -1).map(c => c.trim());
             i += 2;
             const rows = [];
@@ -108,15 +145,22 @@
           while (
             i < lines.length &&
             lines[i].trim() &&
-            !lines[i].trim().startsWith('##') &&
-            !lines[i].trim().startsWith('|') &&
+            !lines[i].trim().startsWith('### ') &&
+            !lines[i].trim().startsWith('## ') &&
+            !lines[i].trim().startsWith('&gt; ') &&
+            !isTableStart(i) &&
             !/^[-*•]\s+/.test(lines[i].trim()) &&
             !/^\d+\.\s+/.test(lines[i].trim())
           ) {
             para.push(formatInline(lines[i].trim()));
             i++;
           }
-          out.push(`<p>${para.join('<br/>')}</p>`);
+          if (para.length > 0) {
+            out.push(`<p>${para.join('<br/>')}</p>`);
+          } else {
+            out.push(`<p>${formatInline(line)}</p>`);
+            i++;
+          }
         }
         return out.join('');
       }
@@ -133,6 +177,9 @@
         statusBanner: '',
         statusError: false,
         storageBackend: 'auto',
+        appMode: 'local',
+        authRequired: false,
+        remoteAuthToken: '',
 
         catalog: {
           gemini: ['gemini-3.5-flash-lite', 'gemini-2.5-pro', 'gemini-2.5-flash'],
@@ -172,6 +219,24 @@
           return renderMarkdownSafe(text);
         },
 
+        apiFetch(url, options = {}) {
+          return apiFetch(url, options, this.remoteAuthToken);
+        },
+
+        setRemoteAuthToken(token) {
+          const trimmed = (token || '').trim();
+          this.remoteAuthToken = trimmed;
+          try {
+            if (typeof window !== 'undefined' && window.sessionStorage) {
+              if (trimmed) {
+                window.sessionStorage.setItem(REMOTE_AUTH_STORAGE_KEY, trimmed);
+              } else {
+                window.sessionStorage.removeItem(REMOTE_AUTH_STORAGE_KEY);
+              }
+            }
+          } catch {}
+        },
+
         providerLabel(p) {
           return { gemini: 'Google Gemini', openai: 'OpenAI', anthropic: 'Anthropic Claude', grok: 'xAI Grok' }[p] || p;
         },
@@ -194,8 +259,9 @@
         },
 
         async bootstrap() {
+          this.remoteAuthToken = readStoredRemoteToken();
           try {
-            const [pRes, hRes] = await Promise.all([fetch('/v1/agent/providers'), fetch('/health/ready')]);
+            const [pRes, hRes] = await Promise.all([this.apiFetch('/v1/agent/providers'), this.apiFetch('/health/ready')]);
             if (pRes.ok) {
               const pData = await parseJsonResponse(pRes, 'Failed loading providers');
               if (pData.providers) this.catalog = pData.providers;
@@ -203,6 +269,8 @@
             if (hRes.ok) {
               const hData = await parseJsonResponse(hRes, 'Failed checking readiness');
               if (hData.storage_backend) this.storageBackend = hData.storage_backend;
+              if (hData.mode) this.appMode = hData.mode;
+              this.authRequired = Boolean(hData.auth_required);
             }
           } catch {}
 
@@ -226,8 +294,9 @@
         async verifyAndEnter() {
           this.verifying = true;
           this.verifyError = '';
+          this.setRemoteAuthToken(this.remoteAuthToken);
           try {
-            const resp = await fetch('/v1/agent/verify-key', {
+            const resp = await this.apiFetch('/v1/agent/verify-key', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
@@ -250,6 +319,9 @@
             this.showKeyModal = false;
             this.statusError = false;
             this.statusBanner = data.message;
+            if (this.authRequired) {
+              await this.refreshLists();
+            }
           } catch (e) {
             this.verifyError = e.message;
           } finally {
@@ -258,12 +330,16 @@
         },
 
         async enterDeterministicMode() {
+          this.setRemoteAuthToken(this.remoteAuthToken);
           this.session = { provider: 'deterministic', model: 'deterministic-v1', apiKey: '' };
           window.sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(this.session));
           this.sessionConfigured = true;
           this.showKeyModal = false;
           this.statusError = false;
           this.statusBanner = 'Entered Offline Deterministic Mode (zero API keys stored).';
+          if (this.authRequired) {
+            await this.refreshLists();
+          }
         },
 
         fmtCents(cents) {
@@ -281,7 +357,7 @@
 
         async refreshLists() {
           try {
-            const [sRes, rRes] = await Promise.all([fetch('/v1/snapshots'), fetch('/v1/runs')]);
+            const [sRes, rRes] = await Promise.all([this.apiFetch('/v1/snapshots'), this.apiFetch('/v1/runs')]);
             if (sRes.ok) {
               this.snapshotsList = await parseJsonResponse(sRes, 'Failed loading snapshots');
               if (!this.snapshotId && this.snapshotsList.length) {
@@ -329,6 +405,8 @@
             role: 'assistant',
             metaLabel: 'schema-mapping-choice',
             text: `File **${this.reportFile.name}** is ready. Choose how you want to map its columns before confirming and running the bidding engine:`,
+            reportFile: this.reportFile,
+            economicsFile: this.economicsFile,
             mappingChoiceCard: {
               reportName: this.reportFile.name,
               economicsName: this.economicsFile ? this.economicsFile.name : null,
@@ -341,35 +419,38 @@
           if (choiceMsg?.mappingChoiceCard) {
             choiceMsg.mappingChoiceCard.selectedMode = mode;
           }
-          await this.inspectAttachedFiles(mode);
+          const repFile = choiceMsg?.reportFile || this.reportFile;
+          const econFile = choiceMsg?.reportFile ? (choiceMsg.economicsFile || null) : this.economicsFile;
+          await this.inspectAttachedFiles(mode, repFile, econFile);
         },
 
-        async inspectAttachedFiles(mappingMode = 'llm') {
-          if (!this.reportFile) return;
+        async inspectAttachedFiles(mappingMode = 'llm', repFile = this.reportFile, econFile = this.economicsFile) {
+          if (!repFile) return;
           this.busy = true;
           this.statusError = false;
           this.workspaceView = 'chat';
 
           try {
             const fd = new FormData();
-            fd.append('report_file', this.reportFile);
-            if (this.economicsFile) fd.append('economics_file', this.economicsFile);
+            fd.append('report_file', repFile);
+            if (econFile) fd.append('economics_file', econFile);
             const hdrs = {
               'X-Mapping-Mode': mappingMode,
               'X-LLM-Provider': this.session.provider,
               'X-LLM-Model': this.session.model,
             };
             if (this.session.apiKey) hdrs['X-LLM-API-Key'] = this.session.apiKey;
-            const resp = await fetch('/v1/ingest/inspect', { method: 'POST', headers: hdrs, body: fd });
+            const resp = await this.apiFetch('/v1/ingest/inspect', { method: 'POST', headers: hdrs, body: fd });
             const data = await parseJsonResponse(resp, 'Report inspection failed');
 
             const pd = data.proposed_defaults || {};
-            this.confirmDefaults = {
+            const cardDefaults = {
               price: Number(pd.default_price || 49.99),
               marginPct: Number(pd.default_margin_pct || 40.0),
               inventoryUnits: Number(pd.default_inventory_units || 120),
               dailyBudget: Number(pd.default_daily_budget || 100.0),
             };
+            this.confirmDefaults = { ...cardDefaults };
             const editableMap = {};
             const mappingsObj = data.proposed_column_mapping?.mappings || {};
             for (const [k, v] of Object.entries(mappingsObj)) {
@@ -384,7 +465,7 @@
             } else if (data.needs_economics_confirmation) {
               summaryText = `Inspected **${data.row_count} rows** (\`${data.start_date}\` to \`${data.end_date}\`) across **${data.distinct_campaigns} campaigns**. Review & confirm the proposed unit economics below to seal and run \`v1\` vs \`v2\`.`;
             } else {
-              summaryText = `Inspected **${data.row_count} rows** and aligned **${data.distinct_skus} SKUs** from \`${this.economicsFile?.name}\`. Click **Confirm & Run Engine** to seal and compare policies.`;
+              summaryText = `Inspected **${data.row_count} rows** and aligned **${data.distinct_skus} SKUs** from \`${econFile?.name}\`. Click **Confirm & Run Engine** to seal and compare policies.`;
             }
 
             this.pushChat({
@@ -394,6 +475,9 @@
                 : (data.needs_column_mapping_confirmation ? 'llm-semantic-schema-mapper + inspect' : 'inspect_uploaded_report (read-only)'),
               text: summaryText,
               inspectionCard: data,
+              reportFile: repFile,
+              economicsFile: econFile,
+              confirmDefaults: cardDefaults,
               editableMapping: editableMap,
               showSamplePreview: mappingMode === 'manual',
               confirmError: '',
@@ -424,9 +508,12 @@
           this.statusError = false;
           try {
             const fd = new FormData();
-            if (this.reportFile) {
-              fd.append('report_file', this.reportFile);
-              if (this.economicsFile) fd.append('economics_file', this.economicsFile);
+            const repFile = msgObj?.reportFile || this.reportFile;
+            const econFile = msgObj?.reportFile ? (msgObj.economicsFile || null) : this.economicsFile;
+            const defaults = msgObj?.confirmDefaults || this.confirmDefaults;
+            if (repFile) {
+              fd.append('report_file', repFile);
+              if (econFile) fd.append('economics_file', econFile);
               if (msgObj?.inspectionCard?.needs_column_mapping_confirmation && msgObj.editableMapping) {
                 const cleanMap = {};
                 for (const [k, v] of Object.entries(msgObj.editableMapping)) {
@@ -434,17 +521,17 @@
                 }
                 fd.append('column_mapping', JSON.stringify(cleanMap));
               }
-              fd.append('default_price', String(this.confirmDefaults.price));
-              fd.append('default_margin_pct', String(this.confirmDefaults.marginPct));
-              fd.append('default_inventory_units', String(this.confirmDefaults.inventoryUnits));
-              fd.append('default_daily_budget', String(this.confirmDefaults.dailyBudget));
+              fd.append('default_price', String(defaults.price));
+              fd.append('default_margin_pct', String(defaults.marginPct));
+              fd.append('default_inventory_units', String(defaults.inventoryUnits));
+              fd.append('default_daily_budget', String(defaults.dailyBudget));
             } else {
               fd.append('use_bundled_examples', 'true');
             }
-            const resp = await fetch('/v1/ingest/confirm-and-run', { method: 'POST', body: fd });
+            const resp = await this.apiFetch('/v1/ingest/confirm-and-run', { method: 'POST', body: fd });
             const data = await parseJsonResponse(resp, 'Confirm and run failed');
 
-            msgObj.confirmed = true;
+            if (msgObj) msgObj.confirmed = true;
             this.snapshotId = data.snapshot.snapshot_id;
             this.campaignNamesMap = data.snapshot.campaign_names || {};
             const cKeys = Object.keys(this.campaignNamesMap);
@@ -473,7 +560,7 @@
           this.statusError = false;
           this.workspaceView = 'chat';
           try {
-            const resp = await fetch('/v1/ingest/confirm-and-run', {
+            const resp = await this.apiFetch('/v1/ingest/confirm-and-run', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ use_bundled_examples: true, snapshot_name: 'examples-34d', replace: true }),
@@ -504,7 +591,7 @@
           this.busy = true;
           this.statusError = false;
           try {
-            const resp = await fetch('/v1/ingest/demo', { method: 'POST' });
+            const resp = await this.apiFetch('/v1/ingest/demo', { method: 'POST' });
             const data = await parseJsonResponse(resp, 'Failed seeding demo');
             this.snapshotId = data.snapshot_id;
             this.diffReport = null;
@@ -526,7 +613,7 @@
           this.busy = true;
           this.statusError = false;
           try {
-            const resp = await fetch('/v1/dry-run', {
+            const resp = await this.apiFetch('/v1/dry-run', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ baseline_policy_version: 'v1', candidate_policy_version: 'v2', snapshot_id: this.snapshotId, random_seed: 42 }),
@@ -550,7 +637,7 @@
           this.busy = true;
           this.statusError = false;
           try {
-            const resp = await fetch('/v1/bidding/run', {
+            const resp = await this.apiFetch('/v1/bidding/run', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ decision_hour: hourIso, policy_version: 'v2', snapshot_id: this.snapshotId, random_seed: 42 }),
@@ -571,7 +658,7 @@
           const params = new URLSearchParams({ limit: '500' });
           if (this.reasonFilter) params.set('primary_reason', this.reasonFilter);
           if (this.termFilter.trim()) params.set('search_term', this.termFilter.trim());
-          const resp = await fetch(`/v1/runs/${runId}/decisions?${params.toString()}`);
+          const resp = await this.apiFetch(`/v1/runs/${runId}/decisions?${params.toString()}`);
           if (resp.ok) {
             const body = await parseJsonResponse(resp, 'Failed loading bid decisions');
             this.decisions = body.items || [];
@@ -592,8 +679,8 @@
               q.set('end_ts', win.endTs);
             }
             const [pRes, aRes] = await Promise.all([
-              fetch(`/v1/metrics/profitability?${q.toString()}`),
-              fetch(`/v1/metrics/anomalies?${q.toString()}`),
+              this.apiFetch(`/v1/metrics/profitability?${q.toString()}`),
+              this.apiFetch(`/v1/metrics/anomalies?${q.toString()}`),
             ]);
             try {
               this.profitabilityResult = await parseJsonResponse(pRes, 'Profitability query failed');
@@ -629,7 +716,10 @@
               search_term: diffRow.search_term,
               limit: '500',
             });
-            const resp = await fetch(`/v1/runs/${runId}/decisions?${params.toString()}`);
+            if (diffRow.decision_hour) {
+              params.set('decision_hour', diffRow.decision_hour);
+            }
+            const resp = await this.apiFetch(`/v1/runs/${runId}/decisions?${params.toString()}`);
             const body = await parseJsonResponse(resp, 'Failed loading bid decision');
             const found = (body.items || []).find(
               d => d.campaign_id === diffRow.campaign_id && d.search_term === diffRow.search_term && d.decision_hour === diffRow.decision_hour
@@ -649,7 +739,7 @@
           this.statusError = false;
           try {
             const q = new URLSearchParams({ snapshot_id: this.snapshotId, split_ratio: '0.7' });
-            const res = await fetch(`/v1/metrics/calibration?${q.toString()}`);
+            const res = await this.apiFetch(`/v1/metrics/calibration?${q.toString()}`);
             this.calibrationReport = await parseJsonResponse(res, 'Calibration failed');
           } catch (e) {
             this.statusError = true;
@@ -724,7 +814,7 @@
             if (this.session.apiKey) {
               headers['X-LLM-API-Key'] = this.session.apiKey;
             }
-            const resp = await fetch('/v1/agent/ask', {
+            const resp = await this.apiFetch('/v1/agent/ask', {
               method: 'POST',
               headers,
               body: JSON.stringify(payload),

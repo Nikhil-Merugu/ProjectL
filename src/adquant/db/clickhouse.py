@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import threading
 from collections.abc import Iterable, Sequence
 from typing import Any
 from uuid import UUID
@@ -55,12 +56,14 @@ from adquant.errors import AdquantError, ErrorCode
 
 
 class ClickHouseRepository(ClickHouseAnalyticsMixin):
-    """ClickHouse analytical & audit repository with separate ingest/read-only clients."""
+    """Thread-safe ClickHouse analytical & audit repository with per-thread clients."""
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
-        self._ingest_client: Client | None = None
-        self._analytics_client: Client | None = None
+        self._opened = False
+        self._clients_lock = threading.Lock()
+        self._thread_local = threading.local()
+        self._all_clients: list[Client] = []
 
     def _query_settings(self) -> dict[str, Any]:
         return {
@@ -68,64 +71,95 @@ class ClickHouseRepository(ClickHouseAnalyticsMixin):
             "max_memory_usage": self._settings.ch_max_memory_bytes,
         }
 
+    def _new_ingest_client(self) -> Client:
+        client = clickhouse_connect.get_client(
+            host=self._settings.ch_host,
+            port=self._settings.ch_port,
+            username=self._settings.ch_ingest_user,
+            password=self._settings.ch_ingest_password.get_secret_value(),
+            database=self._settings.ch_database,
+            connect_timeout=self._settings.ch_query_timeout_sec,
+            send_receive_timeout=self._settings.ch_query_timeout_sec,
+            autogenerate_session_id=False,
+            settings=self._query_settings(),
+        )
+        with self._clients_lock:
+            self._all_clients.append(client)
+        return client
+
+    def _new_analytics_client(self) -> Client:
+        client = clickhouse_connect.get_client(
+            host=self._settings.ch_host,
+            port=self._settings.ch_port,
+            username=self._settings.ch_analytics_user,
+            password=self._settings.ch_analytics_password.get_secret_value(),
+            database=self._settings.ch_database,
+            connect_timeout=self._settings.ch_query_timeout_sec,
+            send_receive_timeout=self._settings.ch_query_timeout_sec,
+            autogenerate_session_id=False,
+            settings=self._query_settings(),
+        )
+        with self._clients_lock:
+            self._all_clients.append(client)
+        return client
+
     def open(self) -> None:
-        if self._ingest_client is None:
-            self._ingest_client = clickhouse_connect.get_client(
-                host=self._settings.ch_host,
-                port=self._settings.ch_port,
-                username=self._settings.ch_ingest_user,
-                password=self._settings.ch_ingest_password.get_secret_value(),
-                database=self._settings.ch_database,
-                connect_timeout=self._settings.ch_query_timeout_sec,
-                send_receive_timeout=self._settings.ch_query_timeout_sec,
-                autogenerate_session_id=False,
-                settings=self._query_settings(),
-            )
-        if self._analytics_client is None:
-            self._analytics_client = clickhouse_connect.get_client(
-                host=self._settings.ch_host,
-                port=self._settings.ch_port,
-                username=self._settings.ch_analytics_user,
-                password=self._settings.ch_analytics_password.get_secret_value(),
-                database=self._settings.ch_database,
-                connect_timeout=self._settings.ch_query_timeout_sec,
-                send_receive_timeout=self._settings.ch_query_timeout_sec,
-                autogenerate_session_id=False,
-                settings=self._query_settings(),
-            )
+        if self._opened:
+            return
+        ingest_c = self._new_ingest_client()
+        try:
+            analytics_c = self._new_analytics_client()
+        except Exception:
+            with self._clients_lock:
+                if ingest_c in self._all_clients:
+                    self._all_clients.remove(ingest_c)
+            ingest_c.close()
+            raise
+        self._thread_local.ingest_client = ingest_c
+        self._thread_local.analytics_client = analytics_c
+        with self._clients_lock:
+            self._opened = True
 
     def close(self) -> None:
-        if self._ingest_client is not None:
-            self._ingest_client.close()
-            self._ingest_client = None
-        if self._analytics_client is not None:
-            self._analytics_client.close()
-            self._analytics_client = None
+        with self._clients_lock:
+            self._opened = False
+            clients = list(self._all_clients)
+            self._all_clients.clear()
+            self._thread_local = threading.local()
+        for client in clients:
+            client.close()
+
+    def _ensure_open(self) -> None:
+        if not self._opened:
+            raise AdquantError(
+                ErrorCode.DEPENDENCY_UNAVAILABLE,
+                "ClickHouse repository is not open",
+                retryable=True,
+            )
 
     def _require_ingest(self) -> Client:
-        if self._ingest_client is None:
-            raise AdquantError(
-                ErrorCode.DEPENDENCY_UNAVAILABLE,
-                "ClickHouse ingestion client is not open",
-                retryable=True,
-            )
-        return self._ingest_client
+        self._ensure_open()
+        client: Client | None = getattr(self._thread_local, "ingest_client", None)
+        if client is None:
+            client = self._new_ingest_client()
+            self._thread_local.ingest_client = client
+        return client
 
     def _require_analytics(self) -> Client:
-        if self._analytics_client is None:
-            raise AdquantError(
-                ErrorCode.DEPENDENCY_UNAVAILABLE,
-                "ClickHouse analytics client is not open",
-                retryable=True,
-            )
-        return self._analytics_client
+        self._ensure_open()
+        client: Client | None = getattr(self._thread_local, "analytics_client", None)
+        if client is None:
+            client = self._new_analytics_client()
+            self._thread_local.analytics_client = client
+        return client
 
     async def ping_and_check_migrations(
         self, required_versions: Sequence[str] = ("001_init.sql",)
     ) -> bool:
-        client = self._require_analytics()
+        self._ensure_open()
 
         def _check() -> bool:
+            client = self._require_analytics()
             try:
                 res = client.query(_SQL_CHECK_MIGRATIONS, settings=self._query_settings())
                 applied = {str(r[0]) for r in res.result_rows}
@@ -138,10 +172,11 @@ class ClickHouseRepository(ClickHouseAnalyticsMixin):
     async def insert_entity_universe(
         self, snapshot_id: UUID, rows: Sequence[EntityUniverseRow]
     ) -> BatchVerificationResult:
-        client = self._require_ingest()
+        self._ensure_open()
         batch_size = self._settings.ch_batch_size
 
         def _write() -> BatchVerificationResult:
+            client = self._require_ingest()
             hasher = hashlib.sha256()
             for offset in range(0, len(rows), batch_size):
                 chunk = rows[offset : offset + batch_size]
@@ -199,11 +234,12 @@ class ClickHouseRepository(ClickHouseAnalyticsMixin):
     async def insert_hourly_telemetry(
         self, snapshot_id: UUID, rows: Sequence[HourlyTelemetryRow]
     ) -> BatchVerificationResult:
-        client = self._require_ingest()
+        self._ensure_open()
         batch_size = self._settings.ch_batch_size
         checksum = compute_telemetry_checksum(list(rows))
 
         def _write() -> BatchVerificationResult:
+            client = self._require_ingest()
             for offset in range(0, len(rows), batch_size):
                 chunk = rows[offset : offset + batch_size]
                 columns = [
@@ -261,10 +297,11 @@ class ClickHouseRepository(ClickHouseAnalyticsMixin):
     async def insert_operational_snapshots(
         self, snapshot_id: UUID, rows: Sequence[OperationalSnapshotRow]
     ) -> BatchVerificationResult:
-        client = self._require_ingest()
+        self._ensure_open()
         batch_size = self._settings.ch_batch_size
 
         def _write() -> BatchVerificationResult:
+            client = self._require_ingest()
             for offset in range(0, len(rows), batch_size):
                 chunk = rows[offset : offset + batch_size]
                 columns = [
@@ -324,9 +361,10 @@ class ClickHouseRepository(ClickHouseAnalyticsMixin):
     async def stream_operational_snapshots(
         self, snapshot_id: UUID, batches: Iterable[Sequence[OperationalSnapshotRow]]
     ) -> BatchVerificationResult:
-        client = self._require_ingest()
+        self._ensure_open()
 
         def _write() -> BatchVerificationResult:
+            client = self._require_ingest()
             total_rows = 0
             hasher = hashlib.sha256()
             for chunk in batches:
@@ -399,9 +437,10 @@ class ClickHouseRepository(ClickHouseAnalyticsMixin):
     async def stream_hourly_telemetry(
         self, snapshot_id: UUID, batches: Iterable[Sequence[HourlyTelemetryRow]]
     ) -> BatchVerificationResult:
-        client = self._require_ingest()
+        self._ensure_open()
 
         def _write() -> BatchVerificationResult:
+            client = self._require_ingest()
             total_rows = 0
             hasher = hashlib.sha256()
             for chunk in batches:
@@ -473,9 +512,10 @@ class ClickHouseRepository(ClickHouseAnalyticsMixin):
     async def insert_snapshot_shocks(
         self, snapshot_id: UUID, rows: Sequence[SnapshotShockRow]
     ) -> BatchVerificationResult:
-        client = self._require_ingest()
+        self._ensure_open()
 
         def _write() -> BatchVerificationResult:
+            client = self._require_ingest()
             if rows:
                 columns = [
                     [r.snapshot_id for r in rows],
@@ -522,9 +562,10 @@ class ClickHouseRepository(ClickHouseAnalyticsMixin):
         return await asyncio.to_thread(_write)
 
     async def read_snapshot_shocks(self, snapshot_id: UUID) -> list[SnapshotShockRow]:
-        client = self._require_analytics()
+        self._ensure_open()
 
         def _read() -> list[SnapshotShockRow]:
+            client = self._require_analytics()
             res = client.query(
                 _SQL_READ_SHOCKS,
                 parameters={"snapshot_id": snapshot_id},
@@ -548,9 +589,10 @@ class ClickHouseRepository(ClickHouseAnalyticsMixin):
         return await asyncio.to_thread(_read)
 
     async def delete_snapshot_data(self, snapshot_id: UUID) -> None:
-        client = self._require_ingest()
+        self._ensure_open()
 
         def _delete() -> None:
+            client = self._require_ingest()
             params = {"snapshot_id": snapshot_id}
             for stmt in (_SQL_DELETE_EU, _SQL_DELETE_TEL, _SQL_DELETE_OPS, _SQL_DELETE_SHOCKS):
                 client.command(stmt, parameters=params, settings=self._query_settings())
@@ -560,11 +602,12 @@ class ClickHouseRepository(ClickHouseAnalyticsMixin):
     async def insert_bid_decisions(
         self, run_id: UUID, rows: Sequence[BidDecisionRow]
     ) -> BatchVerificationResult:
-        client = self._require_ingest()
+        self._ensure_open()
         batch_size = self._settings.ch_batch_size
         checksum = compute_decision_checksum(list(rows))
 
         def _write() -> BatchVerificationResult:
+            client = self._require_ingest()
             for offset in range(0, len(rows), batch_size):
                 chunk = rows[offset : offset + batch_size]
                 columns = [
@@ -680,9 +723,10 @@ class ClickHouseRepository(ClickHouseAnalyticsMixin):
         return await asyncio.to_thread(_write)
 
     async def insert_replay_report(self, report: ReplayReportRow) -> None:
-        client = self._require_ingest()
+        self._ensure_open()
 
         def _write() -> None:
+            client = self._require_ingest()
             client.insert(
                 "replay_reports",
                 [

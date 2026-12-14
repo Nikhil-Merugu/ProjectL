@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import math
 from datetime import UTC, datetime, time, timedelta
@@ -828,7 +829,10 @@ async def import_tabular_snapshot(
                 manifest_json=parsed.snapshot.manifest_json,
             )
         except Exception as exc:
-            await pg.delete_snapshot(snap_id)
+            with contextlib.suppress(Exception):
+                await ch.delete_snapshot_data(snap_id)
+            with contextlib.suppress(Exception):
+                await pg.delete_snapshot(snap_id)
             if isinstance(exc, AdquantError):
                 raise
             raise AdquantError(
